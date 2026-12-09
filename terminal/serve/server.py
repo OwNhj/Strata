@@ -7624,9 +7624,11 @@ def body_limit() -> int:
 def make_handler(svc: Service):
     class Handler(BaseHTTPRequestHandler):
         timeout = PEER_STALL_S
-        protocol_version = "HTTP/1.0"                       # SSE ends by closing the connection
+        protocol_version = "HTTP/1.1"                       # chunked SSE, llama.cpp-style framing
 
         record = None                                       # #332: this request's monitor record, if kept
+        sse_chunked = False                                 # this response is a chunked SSE stream
+        sse_done = False                                    # its terminating zero chunk was written
         watch_done = None                                   # #430 #431: stops this request's disconnect watcher
         cancel_event = None                                 # active generation owned by this handler
         body_read = False                                   # whether a handler took this request's body
@@ -7637,8 +7639,13 @@ def make_handler(svc: Service):
 
         def handle_one_request(self):
             self.answer_started = False
-            super().handle_one_request()
-            self._drain_body()
+            self.sse_chunked = False
+            self.sse_done = False
+            try:
+                super().handle_one_request()
+            finally:
+                self._sse_end()
+                self._drain_body()
 
         def send_response(self, code, message=None):
             self.answer_started = True                 # a malformed-request answer can only replace one not yet begun
@@ -7787,11 +7794,13 @@ def make_handler(svc: Service):
             return False
 
         def end_headers(self):
-            # HTTP/1.0 without keep-alive: the server closes the connection after every response.  Say so, or a
-            # client that pools connections (.NET's SocketsHttpHandler) can put its next request on this socket
-            # before the close reaches it, and that request fails with "response ended prematurely" without the
-            # server ever reading it (a .NET agent app, 2026-10-03: 25 of ~1000 requests, 1-24 ms after the previous answer).
-            self.send_header("Connection", "close")
+            # Streamed responses are HTTP/1.1 chunked SSE (llama.cpp-style): the terminating zero chunk ends the
+            # response and the socket stays pooled, so a slow reader never turns into a server-side close.
+            # Ordinary responses keep their Content-Length; say close so a pooling client cannot reuse the socket
+            # before the close reaches it (a .NET agent app, 2026-10-03).
+            if not self.sse_chunked:
+                self.send_header("Connection", "close")
+                self.close_connection = True
             super().end_headers()
 
         def _watch_client(self, cancel: threading.Event) -> None:
@@ -8741,20 +8750,65 @@ def make_handler(svc: Service):
                   if shared else "[strata] other apps use their own settings again", flush=True)
             self._json(200, {"shared": bool(shared), "defaults": shared})
 
+        def _sse_write(self, data: bytes) -> None:
+            """Write one SSE frame; chunked framing keeps Node/undici reading like llama.cpp's server."""
+            if self.sse_chunked and not self.sse_done:
+                frame = f"{len(data):x}\r\n".encode() + data + b"\r\n"
+            else:
+                frame = data
+            # A frame that blocks is the whole request waiting behind the reader.  Say so now and then, with the
+            # seconds it took: a slow reader and a slow engine look the same in a tok/s line otherwise.
+            t0 = time.monotonic()
+            self.wfile.write(frame)
+            spent = time.monotonic() - t0
+            if spent > 1.0:
+                now = time.monotonic()
+                if now - getattr(self, "_sse_slow_at", 0.0) > 5.0:
+                    self._sse_slow_at = now
+                    print(f"[strata] the client read slowly: one SSE frame ({len(frame)} B) blocked {spent:.1f} s",
+                          flush=True)
+
+        def _sse_end(self) -> None:
+            """Terminate the chunked SSE stream; idempotent and safe after a disconnect."""
+            if self.sse_chunked and not self.sse_done:
+                self.sse_done = True
+                try:
+                    self.wfile.write(b"0\r\n\r\n")
+                    self.wfile.flush()
+                except OSError:
+                    pass
+
         def _sse(self):
             self._note(http_status=200)
+            self.sse_chunked = True
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-cache")
             self.send_header("X-Accel-Buffering", "no")   # nginx and similar proxies pass each event at once
+            self.send_header("Transfer-Encoding", "chunked")
             self._cors()
             self.end_headers()
+            # Small SSE frames (a few hundred bytes each) are exactly what Nagle's algorithm delays: without
+            # TCP_NODELAY every frame waits for the previous one's ACK, and a long stream arrives in 40 ms steps.
+            try:
+                self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
             # (#4271) a stuck write ends as OSError: disconnected.  The connection's own PEER_STALL_S deadline stays the
             # bound when it is the shorter one: one stall rule for every socket operation.
+            # A reader that pauses a moment must not stall the whole request: the default send buffer fills in well
+            # under a second at decode speed, and from then on every frame's write() waits for the reader.  Headroom
+            # keeps this handler draining the engine meanwhile (STRATA_SSE_SNDBUF, 0 = kernel default).
+            try:
+                sndbuf = int(os.environ.get("STRATA_SSE_SNDBUF", str(2 << 20)) or 0)
+                if sndbuf > 0:
+                    self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, sndbuf)
+            except (OSError, ValueError):
+                pass
             limits = [x for x in (STREAM_WRITE_TIMEOUT_S, self.timeout) if x]     # self.timeout: PEER_STALL_S when the class was made
             if limits:
                 try:
-                    self.connection.settimeout(min(limits))
+                    self.connection.settimeout(min(limits))     # bounded: no timeout at all pins the request forever
                 except OSError:
                     pass
 
@@ -8922,17 +8976,17 @@ def make_handler(svc: Service):
             try:
                 for c in chunks:
                     if c is None:
-                        self.wfile.write(b": keep-alive\n\n")      # an SSE comment: clients ignore it
+                        self._sse_write(b": keep-alive\n\n")      # an SSE comment: clients ignore it
                     elif split_usage and c.get("usage") is not None:
                         head = {k: v for k, v in c.items() if k != "usage"}
                         tail = {"id": c["id"], "object": c["object"], "created": c["created"], "model": c["model"],
                                 "choices": [], "usage": c["usage"]}
                         for part in (head, tail):
-                            self.wfile.write(b"data: " + json.dumps(part, ensure_ascii=False).encode() + b"\n\n")
+                            self._sse_write(b"data: " + json.dumps(part, ensure_ascii=False).encode() + b"\n\n")
                     else:
-                        self.wfile.write(b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n")
+                        self._sse_write(b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n")
                     self.wfile.flush()
-                self.wfile.write(b"data: [DONE]\n\n")
+                self._sse_write(b"data: [DONE]\n\n")
             except OSError:
                 self._note(outcome="disconnected")
                 svc.note_client_disconnect(cancel)           # client went away: stop the engine
@@ -8965,7 +9019,7 @@ def make_handler(svc: Service):
             error = {"type": kind, **({"code": code} if code else {}), "message": message}
             self._note(error=error)
             try:
-                self.wfile.write(b"data: " + json.dumps({"error": error}).encode() + b"\n\ndata: [DONE]\n\n")
+                self._sse_write(b"data: " + json.dumps({"error": error}).encode() + b"\n\ndata: [DONE]\n\n")
                 self.wfile.flush()
             except OSError:
                 self._note(outcome="disconnected")
@@ -8977,7 +9031,7 @@ def make_handler(svc: Service):
             self._sse()
             try:
                 for e in events:
-                    self.wfile.write(f"event: {e['type']}\n".encode() + b"data: " +
+                    self._sse_write(f"event: {e['type']}\n".encode() + b"data: " +
                                      json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
                     self.wfile.flush()
             except OSError:
@@ -9063,7 +9117,7 @@ def make_handler(svc: Service):
             last = time.monotonic()
 
             def send(e):
-                self.wfile.write(f"event: {e['type']}\n".encode() + b"data: " +
+                self._sse_write(f"event: {e['type']}\n".encode() + b"data: " +
                                  json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
 
             try:
@@ -9075,7 +9129,7 @@ def make_handler(svc: Service):
                             send(asm.in_progress())
                             last = time.monotonic()
                         else:
-                            self.wfile.write(b": keep-alive\n\n")
+                            self._sse_write(b": keep-alive\n\n")
                     else:
                         send(e)
                         last = time.monotonic()
@@ -9238,10 +9292,10 @@ def make_handler(svc: Service):
             try:
                 for item in events:
                     if item is None:
-                        self.wfile.write(b": keep-alive\n\n")
+                        self._sse_write(b": keep-alive\n\n")
                     else:
                         name, e = item
-                        self.wfile.write(f"event: {name}\n".encode() + b"data: " +
+                        self._sse_write(f"event: {name}\n".encode() + b"data: " +
                                          json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
                     self.wfile.flush()
             except OSError:
@@ -9251,16 +9305,16 @@ def make_handler(svc: Service):
             except EngineDied as e:                          # mid-stream: Anthropic's error event
                 err = {"type": "error", "error": {"type": "api_error", "message": died_note(e)}}
                 self._note(error=err["error"])
-                self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
+                self._sse_write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
             except QueueWaitExpired as e:
                 err = {"type": "error", "error": {"type": "rate_limit_error", "code": "queue_wait_timeout",
                                                    "message": str(e)}}
                 self._note(error=err["error"])
-                self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
+                self._sse_write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
             except ValueError as e:                          # the engine's ERR after the stream started
                 err = {"type": "error", "error": {"type": "api_error", "message": str(e)}}
                 self._note(error=err["error"])
-                self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
+                self._sse_write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
             except (GpuBusy, EngineStarting, EngineStuck, ModelBusy) as e:   # _post would write HTTP into the stream's body
                 self._anthropic_failed(str(e), "overloaded_error" if isinstance(e, GpuBusy) else "api_error")
             except ClientGone:
@@ -9272,7 +9326,7 @@ def make_handler(svc: Service):
             err = {"type": "error", "error": {"type": kind, "message": message}}
             self._note(error=err["error"])
             try:
-                self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
+                self._sse_write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
             except OSError:
                 self._note(outcome="disconnected")
 
