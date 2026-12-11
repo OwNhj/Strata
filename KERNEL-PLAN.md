@@ -69,3 +69,20 @@ __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a, true, b, c, false);
 2. 精筛：只对 top 超块内的 block 精确打分，写回 `scores`，其余 -inf；
 3. `STRATA_SELECT_COARSE=1` 开关，默认关；
 4. 质量门：recall@k ≥ 99% + needle 不退化。
+
+## 更新 2026-12-11 18:5x — 拆分 select 内部
+
+给 `qsa select` 加了一个阶段标记（`kPfQsaTopk`），188K prompt 实测：
+
+| 子阶段 | ms | 占比 |
+|---|---:|---:|
+| qsa select（打分） | 32 | 0.1% |
+| qsa topk（选择） | 5,758 | 11.2% |
+
+**注意**：32 ms 对 188K×16K×128 的 GEMM 来说不合理，怀疑是**流归属问题**
+（打分内核跑在 `m.cs`，而阶段事件打在 `cs` 上），内部拆分可能失真；
+但两者之和 5,790 ms 与拆分前同长度的 `qsa select` 一致，所以**阶段总量可信**。
+
+下一步：把标记改到与内核同一个流上，确认归属；若坐实 topk 是主因，
+则优化 `block_topk_kernel`（目前是 4 轮 8-bit radix + 2 轮计数/发射，
+对同一段 score 全量扫描 6 遍）→ 用共享内存候选表把全局扫描降到 2 遍。
