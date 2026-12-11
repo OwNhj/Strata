@@ -125,7 +125,15 @@ if(Q4LITE_HIP)
   set_source_files_properties(${_q4_cu_files} ${engine_root}/src/kernels/cuda/mla_latent_attn.cu ${engine_root}/src/kernels/cuda/dflash2.cu PROPERTIES LANGUAGE HIP)
   add_library(q4lite_hip_rt INTERFACE)
   target_include_directories(q4lite_hip_rt BEFORE INTERFACE "${_hc}" "${engine_root}/include")
-  target_compile_definitions(q4lite_hip_rt INTERFACE STRATA_USE_HIP=1 STRATA_WMMA_GFX11=1)
+  target_compile_definitions(q4lite_hip_rt INTERFACE STRATA_USE_HIP=1)
+  # STRATA_WMMA_GFX11 gate: the RDNA3 WMMA GEMM's intrinsics only compile for gfx11 targets
+  # (engine/src/prefill/wmma_gemm.cu: gfx1100/1101/1102/1103/1150/1151), and cmake/hip_backend.cmake
+  # defines this macro only when the architecture list matches gfx11.  On gfx1200/gfx1201 the
+  # kernels would hold no device code and the runtime gate returns false, so defining it is dead
+  # weight; the same gate as the main engine keeps the two builds consistent.
+  if(CMAKE_HIP_ARCHITECTURES MATCHES "gfx11")
+    target_compile_definitions(q4lite_hip_rt INTERFACE STRATA_WMMA_GFX11=1)
+  endif()
   file(TO_CMAKE_PATH "${_hc}/cuda_runtime.h" _hc_force)
   file(TO_CMAKE_PATH "${_hc}/cuda_fp16.h" _hc_force_fp16)
   target_compile_options(q4lite_hip_rt INTERFACE "$<$<COMPILE_LANGUAGE:CXX>:-include>" "$<$<COMPILE_LANGUAGE:CXX>:${_hc_force}>"

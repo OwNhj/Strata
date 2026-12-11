@@ -82,6 +82,9 @@ if(STRATA_Q4S AND NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite
   message(STATUS "strata: Qwen4 .strata (Q4S) expert route compiled in (STRATA_HAVE_Q4S)")
 endif()
 
+# LOCAL: --kv fp8 compile switch (cache: OFF = int8-only kernels)
+option(STRATA_ENABLE_KV_FP8 "Compile --kv fp8 into this shape kernels (OFF: int8-only, faster decode)" ON)
+
 if(_strata_geo_header)
   set(_strata_geo_out "${CMAKE_BINARY_DIR}/strata_geometry")
   file(MAKE_DIRECTORY "${_strata_geo_out}/strata/core")
@@ -90,7 +93,10 @@ if(_strata_geo_header)
   configure_file("${_strata_geo_out}/strata/core/geometry_selected.hpp.tmp" "${_strata_geo_out}/strata/core/geometry_selected.hpp" COPYONLY)
   include_directories(BEFORE "${_strata_geo_out}")
   # --kv fp8 (include/strata/kernels/kv_fp8.hpp) is compiled into the non-default geometries only: the Flash-Next kernels stay the text they were
-  add_compile_definitions(STRATA_KV_FP8=1)
+  # LOCAL (pre-merge) gate kept for the A/B: with fp8 compiled in, every K/V read in the decode kernel carries a live branch; OFF keeps int8-only kernels.
+  if(STRATA_ENABLE_KV_FP8)
+    add_compile_definitions(STRATA_KV_FP8=1)
+  endif()
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_strata_geo_header}")
   message(STATUS "strata: compiled geometry ${_strata_geo_label} (${_strata_geo_header})")
 else()
