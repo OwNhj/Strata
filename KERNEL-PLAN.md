@@ -253,3 +253,29 @@ query 侧则每 key tile 重读一次（8 倍于现状），但 query 数据是 
 不再盲改打分器。改做两件确定性更高的事：
 1. `WITER` 4→8（key tile/ warp）与 `WQS` 对齐这类**一参数、可秒回滚**的几何微调，用现有 harness 量；
 2. 若几何调优也到头，就把结论如实写死：**在无 kernel 计数器的条件下，这一步的 40% 目标不可达**，并把力气回到已验证有空间的别处（例如 525K 时占 35% 的 attention 的 V 反量化）。
+
+## Round 2 收尾：几何微调也落在噪声里
+
+`WITER` 4→8（每 warp 的 key tile 数，CTA 数减半 ⇒ query 铺设次数减半）：
+
+| 配置 | qsa select | PP |
+|---|---:|---:|
+| WITER=4（默认） | 5,540–5,737 ms | 3,641–3,653 |
+| **WITER=8** | **5,618 ms** | 3,644 |
+
+**无收益**，已回滚。至此在打分器上被实验否掉的假设：MMA 算力、split3 的 ALU、top-k、key 流量（sel_batch）、
+CTA 几何（WITER）。全部落在 ±3% 噪声内。
+
+## 阻塞点（具体、可解除）
+
+**拿不到 kernel 级计数器**是唯一卡住的东西。四条路都证明了不行：
+
+1. `rocprofv3 --pid` attach → 需进程启动时注入
+2. `rocprofv3 -- python3 server.py` → 子进程内核不被记录
+3. 配置 env 注入 `HSA_TOOLS_LIB` → 引擎能跑，但 SIGTERM 不触发 finalization，无输出
+4. 直接跑引擎二进制 → **引擎没有 `--port/--host`**，它的 serve 通道由 server.py 托管，无法独立起服务
+
+**解除方式（需要用户点头）**：改 `terminal/serve/server.py` 两处
+（① `quiet_crash_env` 不剥离 `HSA_TOOLS_LIB`；② 停机走正常退出而非 SIGKILL），
+或允许把引擎的 serve 通道（端口/管道）参数化。任一完成后即可拿到逐核时间与 PMC，
+本目标剩下的工作量从"盲猜"变成"照数据改"。
