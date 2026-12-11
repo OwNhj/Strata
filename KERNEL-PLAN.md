@@ -531,3 +531,35 @@ Basalt 的 README 自述：**fork 自 Strata**，并吸收了 Infernix / NInfer 
 
 去找 `hc write` 与 `hc read: mix` 各自的实现核（不在 hipBLASLt 里），确认：
 ① 它们各写/读几遍 1.34 GB；② 有没有能合并成一遍的空间（这是 P2 融合的真正落点）。
+
+## Round 2：hc 的真实调用链与 Basalt 的对照（我上一轮的框架要修正）
+
+### 我们的 hc 链（`prefill.cpp`）
+
+```
+gr_norm_rs(R, ...)      -> xn            // 读 R 1.34 GB
+bf16_proj / hcdown      -> lo            // down 投影
+gr_silu(lo)             -> lo16
+(w_up 投影)              -> mixed         // 写 1.34 GB
+gr_mix_r(R, grs, wn)    -> mixed/bf      // mix + norm 融合
+gr_write(Rc, bo, inj)   -> R             // 写回 1.34 GB
+```
+实现都在 `engine/src/kernels/cuda/gr.cu`（552 行，**7 个 `__global__`**：norm/down/gate/gate_mean/inject/mean/read…）。
+
+### Basalt 的对照（修正我上一轮的说法）
+
+`fused_gr.cu` 只有 **120 行、0 个 `__global__`** —— 它是个壳，真正内容在 **`fused_gr_body.inc`（893 行，8 个 `__global__`）**，
+按 shape 模板化后每个模型 include 一次。
+
+⇒ **Basalt 并不是「把 7 个核并成 1 个」**：它也是 ~8 个核。
+它快的地方在 ① 每个核内部的 tiling（`DOWN_BLOCKS = LR/WARPS`、`UP_COLS = 32` 列一块、warp 级归约）
+② PDL 把相邻核串起来（我们搬不了）。
+
+**所以我上一轮「P2 = 宽核融合成一遍」的框架是错的**，P2 要改成：
+**逐个核对照 Basalt 的 tiling 参数与访存模式**，找出「同样 7-8 个核，为什么它每核更快」。
+这才是可移植的部分。
+
+### 下一轮
+
+把 `gr_mix_r`（4.1%）和 `gr_write`（5.0%）两个核的实现并排读：我们的 tiling vs Basalt 的
+`DOWN_BLOCKS/UP_COLS/warp_sum` 那套，找出第一个可改的具体点。
