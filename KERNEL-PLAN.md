@@ -499,3 +499,35 @@ Basalt 的 README 自述：**fork 自 Strata**，并吸收了 Infernix / NInfer 
 
 下一轮：给 `hc read: down+silu` 建一个对照实验（同样的 T×D 输入、只做读写不做 GEMM），
 量出「纯搬运」的下界，再决定融合的具体形态。
+
+## Round 1（新 goal）：hc 不走 hipBLASLt —— 上一轮的「未标定 GEMM」假设排除
+
+`STRATA_HIPBLASLT_VERBOSE=1` + 63K prompt，抓到的 fallback 形状全是主干尺寸：
+
+```
+8 N=2048 K=2048    5 N=8192 K=256    4 N=8192 K=2048
+7 N=512  K=2048    5 N=256  K=8192   2 N=2048 K=4096 ...
+```
+
+**没有一条 N=320 / K=10240**（hc 的 down 是 (T×10240)×(10240×320)）。
+⇒ hc 的投影走的是自己的路（`gemm.bf16_hcd_exact` / `strata_pf_hcdown_bf16` / `bf16_proj`），
+**调 hipBLASLt 表对 hc 无效**。这条也划掉，省得再去跑 calibrate。
+
+### 188K 的 hc 六段实测（复核）
+
+| 段 | ms | 占比 |
+|---|---:|---:|
+| hc write | 2,565 | 5.0% |
+| hc read: mix | 2,112 | 4.1% |
+| hc read: up | 1,074 | 2.1% |
+| hc read: down+silu | 745 | 1.5% |
+| hc read: inject | 538 | 1.1% |
+| hc read | 51 | 0.1% |
+| **合计** | **7,085** | **13.8%** |
+
+其中 **write + mix = 4,677 ms（9.1%）是纯数据搬运**，4 流状态每层 1.34 GB。
+
+### 下一步
+
+去找 `hc write` 与 `hc read: mix` 各自的实现核（不在 hipBLASLt 里），确认：
+① 它们各写/读几遍 1.34 GB；② 有没有能合并成一遍的空间（这是 P2 融合的真正落点）。
