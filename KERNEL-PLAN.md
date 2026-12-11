@@ -466,3 +466,36 @@ Basalt 的 README 自述：**fork 自 Strata**，并吸收了 Infernix / NInfer 
 
 **判断：hc 融合的收益上限 15.4%，但要动的是一段充满运行时语义分支的稠密代码，
 回归风险远高于前面几次 kernel 级改动。要继续，需要先有一份完整的语义矩阵（哪些条件下哪条路走）。**
+
+## Round 9：新 goal（hc 三段式）开工 —— 先把 hc 的成本性质算清楚
+
+### 修正上一个判断：`hc write` 已和下一半的 norm 融合过
+
+`prefill.cpp:8624` 的注释原文：
+
+> the write-back (and the next half's norm) on its own line; it used to be charged to the phase before
+> **F-2: fused with the next half's norm when nothing else touches R in between**
+
+⇒ 上游已经做过一次融合（和 down+inject 融合 `strata_pf_hcdown_bf16` 一样）。可再榨的空间要在别处找。
+
+### hc 各段的算术强度（188K，T=32768/chunk）
+
+| 段 | 形状 | 每层数据量 | 实测 | 判读 |
+|---|---|---:|---:|---|
+| down+silu | (T×10240)×(10240×320) | 激活 1.34 GB + 权重 6.5 MB | 745 ms | 权重可忽略，**激活带宽主导**；理论下界 ~90 ms ⇒ 有 8× 空间 |
+| up | (T×320)×(320×10240) | 输出 1.34 GB | 1,074 ms | 写带宽主导 |
+| write | T×10240 写回 | 1.34 GB/层 | 2,565 ms | 纯搬运 |
+| mix | 4 流混合 | 1.34 GB | 2,112 ms | 纯搬运 |
+
+⇒ **hc 的 15.4% 里，绝大部分是「1.34 GB/层 × 40 层 = 54 GB/chunk」的激活搬运**，而实测只跑到
+~7 GB/s。这不是融合能消掉的流量，是**搬运效率**问题（小 N 的 skinny GEMM、访存模式、occupancy）。
+
+### 因此三步的预期要重排
+
+- **P1 hc8 权重 int8**：down 的权重只有 6.5 MB/层，占比极小 ⇒ **收益会远小于预期**，降级为「顺手做」；
+- **P2 宽核融合**：消不掉流量，但能改善访存模式与 occupancy ⇒ 仍是主力；
+- **真正的靶**其实是「54 GB/chunk 只跑出 7 GB/s」这件事 —— 要先量清楚是访存模式还是 occupancy，
+  可用手段：把 down 投影单独换成一个纯带宽测试核做对照。
+
+下一轮：给 `hc read: down+silu` 建一个对照实验（同样的 T×D 输入、只做读写不做 GEMM），
+量出「纯搬运」的下界，再决定融合的具体形态。
