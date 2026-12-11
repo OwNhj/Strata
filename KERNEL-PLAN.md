@@ -378,3 +378,25 @@ int8 这条路（本 goal 的原方案）到此可以判定为**不可行**，�
 
 **这不是「改打分器」能解决的，是二维 tiling 的重新设计**，需要单独的设计周期。
 本 goal 的 40% 目标在当前环境（无 kernel 级计数器、每次迭代 ~7 分钟）下不可达。
+
+## Round 6：换靶 —— 动 attention 的 P·V（用户指示「直接动 kernel」）
+
+goal 已改写成新目标并 resume。选它的理由（全是本会话实测的）：
+
+| 事实 | 数值/位置 |
+|---|---|
+| `qsa attn` 占长上下文 prefill | 188K：**18,022 ms / 51,208 ms = 35%**；525K：30.5% |
+| 现实现 | `qsa_prompt_attn.cu` `prompt_attn_wmma_kernel`，fp16 WMMA + hi/lo 拆分 |
+| 内层浪费 | 每个 ks、每个 j 都做 **8 次 `(half)(int8) S.v[...]` 转换**；p 还要拆 fp16 hi+lo |
+| CUDA 侧对照 | `prompt_attn_i8v3_k8v4_kernel`（int8 张量核 QK^T）在 `#if !defined(__HIPCC__)` 里，HIP 构建根本没有 |
+| IU8 可用性 | 已由 `tools/iu8_wmma_probe.cu` 验证：布局同 bf16、有符号 int8、256/256 精确 |
+
+### 改法（P·V 段，`STRATA_PA_PV_I8`）
+
+1. p 按 wave 量化成 int8 **两段**（`p = ph + pl/128`），cells 的 scale 在量化前乘进去；
+2. V 用现成的 `S.v` int8 码**直接进 IU8**，内层 8 次/ tile 的 `int8→half` 转换全部消失；
+3. frame scale（`vdown / pscale`）移到 epilogue，一次乘完；
+4. MMA 次数不变（两段 = 两次 IU8，与原 hi/lo 两次 fp16 相同），所以这是一个**纯 ALU 削减**的改动，
+   不赌算力，赌的是把这些逐元素转换从内层拿掉。
+
+验收：`qsa attn` −20% 以上（PP ≥2%），对拍 greedy 输出一致或首 token KL ≤ 0.002。
