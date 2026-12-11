@@ -46,3 +46,26 @@ __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a, true, b, c, false);
 - 正确性：与原打分器逐元素对比，选中集合翻转 ≤0.5%
 - 性能：`qsa select` −30% 以上（210K ≈ PP +4%，525K ≈ PP +7%）
 - 不达标不合入
+
+## 更新 2026-12-11 18:3x
+
+### profiling 受挫（记录，避免重复踩）
+
+- `rocprofv3 --pid` attach：`ptrace_scope=0` 也不管用，`librocprofiler-sdk-rocattach.so` 返回 1
+  —— 该机制要求目标进程**启动时**注入工具库。
+- `rocprofv3 -- python3 server.py`：引擎子进程的 kernel 没被记录（`tr_kernel_trace.csv` 仅 600 B）。
+- 要 kernel trace 只能改 server.py 的 spawn（给子进程透传 `HSA_TOOLS_LIB`）或直接包裹引擎二进制。未做。
+
+### 结论调整：select 是 O(T²)
+
+`active_blocks=16427`（capacity 262146，block=16 cells），分数缓冲按 256 query 分片复用（~16.8 MB），
+所以不是缓存/显存问题，而是「每个 query 对全部 block 打分」的流程本身。
+
+实测拟合 T²：10.8K→210K（长度 19.4×）时 select 67×；210K→525K（2.5×）时 5.1×。
+
+### 方案 B（下一刀）：两级候选
+
+1. 粗筛：超块（G=8 blocks）用同一份 pooled 表示打分，工作量 1/G；
+2. 精筛：只对 top 超块内的 block 精确打分，写回 `scores`，其余 -inf；
+3. `STRATA_SELECT_COARSE=1` 开关，默认关；
+4. 质量门：recall@k ≥ 99% + needle 不退化。
