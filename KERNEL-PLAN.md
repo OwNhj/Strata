@@ -199,3 +199,28 @@ traffic ≈ (188K/32)·12.6 MB + 9.3 ≈ 74 + 9.3 ≈ 83 GB   → 约 2× 改善
 | 调用 | `__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a, true, b, c, false)`，`(true,true)` 与有符号 int8 点积一致（256/256 精确匹配） |
 
 ⇒ 之前担心的「符号语义不确定」风险已消除。下一轮直接写 int8 三段打分器。
+
+## Round 1 结尾：32 query/CTA 这条方案在**寄存器**上不成立
+
+把 int8 三段核写出来时撞上真正的问题：**不是 LDS，是累加器**。
+
+WMMA 的 D 片段是每个 lane 8 个 int32，per (head, part)：
+- 16 query × 1 tile：3 part × 4 head × 8 = **96 个 int 寄存器**
+- 32 query = 2 个 tile：**192 个** ← 加上 A/B 片段和地址，直接爆掉 gfx12 的 256 VGPR 预算，
+  wave 数掉到 1，正好抵消我们想换来的 occupancy
+
+所以「在 LDS 里换 int8 以塞下 32 query」这一步，省下的是 LDS，付出的是翻倍的累加器 —— **净亏**。
+
+### 修正后的方案：把 **key** 放进 LDS，而不是 query
+
+反过来做才对：
+
+- 现状：query 在 LDS（52 KB / 16 个），key 每次从 L2 流 —— 一个 CTA 只覆盖 16 query
+- 改为：**key tile 进 LDS**（16 块 × 128 维 × 三段 int8 = **6 KB/ warp tile**，非常小），
+  一个 CTA 覆盖 **128 个 query**（8 个 16-query 小片，逐片算完就写，累加器始终只要 96 个）
+- key 的读取次数从 `T/16` 掉到 `T/128` = **8 倍**，而累加器和 LDS 都不涨
+
+query 侧则每 key tile 重读一次（8 倍于现状），但 query 数据是 3 段 int8（384 B/head），
+且总量远小于 key 池 —— 而且本轮已证明 traffic 本来就不是瓶颈。**净收益方向正确。**
+
+下一轮：按这个结构重写（key tile LDS 暂存 + 128 query/CTA）。
