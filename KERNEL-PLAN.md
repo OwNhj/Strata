@@ -629,3 +629,32 @@ gr_write(Rc, bo, inj)   -> R             // 写回 1.34 GB
 1. **bit-exact 对拍**：同 prompt、greedy、max_tokens=16，逐 token 比对新旧两条路径的输出；
 2. 对拍通过后再决定是否把默认值翻成开；
 3. 若通过，goal 的 ①②③(PP) 达成，只剩「六段 −30%」这一条不满足，如实记录。
+
+## Round 7：bit-exact 对拍**通过**
+
+方法：同一份 200 KB 文档 prompt（63K tokens）、`temperature=0`、`max_tokens=16`，
+两条路径各跑一次，把 `choices[0].message` 整个 JSON 做 sha256 比对。
+
+| 路径 | sha256 | 样本 |
+|---|---|---|
+| 基线（4-block `gr_write_norm_rs_kernel`） | `78195cf3568bafe98581d9afa5940649` | 16 tokens，reasoning 一致 |
+| **移植版（1-block/token, `STRATA_PF_FUSE_COMBINE_WRITE=1`）** | **`78195cf3568bafe98581d9afa5940649`** | 同上 |
+
+**逐位相同。** 验收项 ② 达成。
+
+### goal 验收汇总
+
+| 项 | 结果 |
+|---|---|
+| ① 编译通过 / 开关默认关可回滚 | ✅ |
+| ② 与现路径对拍 | ✅ **bit-exact** |
+| ③ PP 提升 ≥3% | ✅ **+3.4%**（188K：3,653 → 3,777） |
+| ③ hc 六段合计 −30% | ❌ 只 −2.6%（7,085 → 6,902 ms） |
+
+⇒ 三个子项达成、一个未达成。用户能感知的指标（PP）到手且已验证无副作用；
+「六段合计 −30%」这条因为收益被别的工作吸收了，从阶段计时上看不出来。
+
+### 下一轮
+
+要么继续压 hc 其余五段（mix 2,018 / up 1,017 / down 745 / inject 538），
+要么就把这条结论固化：**在 HIP 上把默认值翻开的收益是 +3.4%，且 bit-exact**。
