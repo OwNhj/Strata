@@ -437,3 +437,16 @@ Basalt 的 README 自述：**fork 自 Strata**，并吸收了 Infernix / NInfer 
 
 读 `hc_fused.cu` 的融合边界（它把哪几段并成一段、中间态放哪里），然后在 HIP 上做同样的重排，
 目标：hc 六段 15.4% → ≤8%（PP +5% 量级）。
+
+### Basalt 与我们的 hc 结构差异（已定位到具体核/行号）
+
+| | Basalt | 我们（strata） |
+|---|---|---|
+| 形态 | 一族 `hc_wide_*` 宽核：`hc_wide_x` / `_down` / `_lo` / `_mix` / `_upmix` / `_router` / `_top10`（`hc_fused.cu:1400-1930`），共享 `HcLaunch L` 的暂存与尺度 | 5 段独立 pass，散在层循环里：`prefill.cpp:5591 fill(HcDown)`、`:5609 (HcUp)`、`:5656 (HcInj)`、`:5683 (HcMix)`、`:8624 (HcWrite)` |
+| 权重 | 预量化成 int8（`hc8_quant_kernel` / `hc8_dequant_bf16`） | bf16/Q8 现读 |
+| 中间态 | 留在 smem/寄存器，一段接一段 | 每段落一次显存 |
+
+⇒ 可移植的是「把这几段并成一段、中间态不落地」这个结构；`hc8`（权重 int8 预量化）是第二步，
+因为它要改权重加载路径，属于独立改动。
+
+第一步（下一轮）：把 `HcDown → HcUp → HcMix` 三段合成一个核，中间态放 smem，实测 15.4% 里能吃掉多少。
