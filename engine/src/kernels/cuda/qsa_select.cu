@@ -941,6 +941,163 @@ bool sel_gfx103_device() {
     }
     return ok[dev] == 1;
 }
+
+// ---- 2026-12-11 (perf/pp-tg-kernel): int8 three-part scorer, precomputed key codes (STRATA_SELECT_I8=1)
+// Round-3 ablation: the bf16 scorer at 188K is 77% data path / 23% MMA.  Keys arrive as 512 B of fp32
+// per row and are split3'd again in every CTA.  Here a per-prompt pass writes 384 B of int8 codes plus a
+// 4 B scale per row once, and the scorer reads those, does no splitting, and scores on IU8 WMMA:
+// q = qs*(q0 + q1/128 + q2/16384), k = ks*(k0 + k1/128 + k2/16384); three int32 accumulators per head.
+constexpr int IQ_ROW = 3 * IDX_DIM;                 // int8 codes per key row
+
+typedef int iq_v2 __attribute__((ext_vector_type(2)));   // 8 int8, one gfx12 WMMA operand
+typedef int iq_v8 __attribute__((ext_vector_type(8)));   // 8 int32, one D fragment
+
+__device__ __forceinline__ int8_t iq_sat8(float x) {
+    return (int8_t) (x <= -127.f ? -127 : (x >= 127.f ? 127 : (int) rintf(x)));
+}
+__device__ __forceinline__ void iq_split3(float x, float s, int8_t& c0, int8_t& c1, int8_t& c2) {
+    c0 = iq_sat8(x / s);
+    const float r1 = x - (float) c0 * s;
+    c1 = iq_sat8(r1 * (128.0f / s));
+    const float r2 = r1 - (float) c1 * (s / 128.0f);
+    c2 = iq_sat8(r2 * (16384.0f / s));
+}
+__device__ __forceinline__ iq_v8 iq_wmma(iq_v2 a, iq_v2 b, iq_v8 c) {
+    return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a, true, b, c, false);
+}
+
+// one thread per key row: its scale over the 128 indexer dims, then the three int8 parts
+__global__ void qsa_split_keys_i8_kernel(const float* __restrict__ pooled, int64_t rows, int8_t* __restrict__ codes,
+                                         float* __restrict__ scale) {
+    const int64_t r = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= rows) return;
+    const float* src = pooled + r * IDX_DIM;
+    float mx = 0.0f;
+    for (int d = 0; d < IDX_DIM; ++d) mx = fmaxf(mx, fabsf(src[d]));
+    const float s = mx > 0.0f ? mx / 127.0f : 1.0f;
+    scale[r] = s;
+    int8_t* q = codes + r * IQ_ROW;
+    for (int d = 0; d < IDX_DIM; ++d) {
+        int8_t c0, c1, c2;
+        iq_split3(src[d], s, c0, c1, c2);
+        q[d] = c0;
+        q[IDX_DIM + d] = c1;
+        q[2 * IDX_DIM + d] = c2;
+    }
+}
+
+// the scorer: queries as int8 three-part in LDS (26 KB for 16), keys read from the precomputed codes
+__global__ void __launch_bounds__(128) block_scores_wmma_i8_kernel(const int8_t* __restrict__ kcodes,
+                                                                  const float* __restrict__ kscale,
+                                                                  const float* __restrict__ q_idx,
+                                                                  const int32_t* __restrict__ steps, int64_t nq,
+                                                                  int64_t max_blocks, int64_t reach,
+                                                                  float* __restrict__ out) {
+    __shared__ __align__(16) int8_t sq[3][IDX_HEADS][WQT][WQS];   // WQS bytes per row (>= IDX_DIM)
+    __shared__ float sqs[IDX_HEADS][WQT];
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5, l16 = lane & 15, g = lane >> 4;
+    const int64_t q0 = (int64_t) blockIdx.y * WQT;
+    for (int i = t; i < WQT * IDX_HEADS; i += 128) {
+        const int qr = i / IDX_HEADS, h = i % IDX_HEADS;
+        const int64_t qi = q0 + qr;
+        const float* src = qi < nq ? q_idx + qi * IDX_HEADS * IDX_DIM + h * IDX_DIM : nullptr;
+        float mx = 0.0f;
+        if (src) for (int d = 0; d < IDX_DIM; ++d) mx = fmaxf(mx, fabsf(src[d]));
+        const float s = mx > 0.0f ? mx / 127.0f : 1.0f;
+        sqs[h][qr] = s;
+        for (int d = 0; d < IDX_DIM; ++d) {
+            int8_t c0, c1, c2;
+            iq_split3(src ? src[d] : 0.0f, s, c0, c1, c2);
+            sq[0][h][qr][d] = c0;
+            sq[1][h][qr][d] = c1;
+            sq[2][h][qr][d] = c2;
+        }
+    }
+    __syncthreads();
+    int hi_nbid = 0;
+    for (int i = 0; i < WQT; ++i) hi_nbid = max(hi_nbid, (int) (q0 + i < nq ? steps[(q0 + i) * kStepCount + kStepNBid] : 0));
+    const int64_t qi = q0 + l16;
+    const int nb_q = qi < nq ? (int) steps[qi * kStepCount + kStepNBid] : 0;
+    for (int it = 0; it < WITER; ++it) {
+        const int64_t b0 = (((int64_t) blockIdx.x * WITER + it) * 4 + warp) * 16;
+        if (b0 >= reach || b0 >= hi_nbid) break;
+        const int64_t row = b0 + l16;
+        const bool rv = row < hi_nbid && row < max_blocks;
+        const int8_t* kc = kcodes + (rv ? row : 0) * IQ_ROW;
+        const float ks = rv ? kscale[row] : 1.0f;
+        iq_v8 acc0[IDX_HEADS], acc1[IDX_HEADS], acc2[IDX_HEADS];
+#pragma unroll
+        for (int h = 0; h < IDX_HEADS; ++h) {
+            acc0[h] = iq_v8{0, 0, 0, 0, 0, 0, 0, 0};
+            acc1[h] = acc0[h];
+            acc2[h] = acc0[h];
+        }
+#pragma unroll 2
+        for (int kk = 0; kk < IDX_DIM / 16; ++kk) {
+            const int off = kk * 16 + g * 8;
+            const iq_v2 A0 = *reinterpret_cast<const iq_v2*>(kc + off);
+            const iq_v2 A1 = *reinterpret_cast<const iq_v2*>(kc + IDX_DIM + off);
+            const iq_v2 A2 = *reinterpret_cast<const iq_v2*>(kc + 2 * IDX_DIM + off);
+#pragma unroll
+            for (int h = 0; h < IDX_HEADS; ++h) {
+                const int8_t* b0p = &sq[0][h][l16][off];
+                const int8_t* b1p = &sq[1][h][l16][off];
+                const int8_t* b2p = &sq[2][h][l16][off];
+                const iq_v2 B0 = *reinterpret_cast<const iq_v2*>(b0p);
+                const iq_v2 B1 = *reinterpret_cast<const iq_v2*>(b1p);
+                const iq_v2 B2 = *reinterpret_cast<const iq_v2*>(b2p);
+                acc0[h] = iq_wmma(A0, B0, acc0[h]);
+                acc1[h] = iq_wmma(A0, B1, acc1[h]);
+                acc1[h] = iq_wmma(A1, B0, acc1[h]);
+                acc2[h] = iq_wmma(A0, B2, acc2[h]);
+                acc2[h] = iq_wmma(A1, B1, acc2[h]);
+                acc2[h] = iq_wmma(A2, B0, acc2[h]);
+            }
+        }
+        if (qi < nq) {
+            float qsv[IDX_HEADS];
+#pragma unroll
+            for (int h = 0; h < IDX_HEADS; ++h) qsv[h] = sqs[h][l16] * ks;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int64_t b = b0 + SEL_ROW(i, g);
+                if (b >= nb_q || b >= max_blocks) continue;
+                float score = 0.0f;
+#pragma unroll
+                for (int h = 0; h < IDX_HEADS; ++h) {
+                    const float d = qsv[h] * ((float) acc0[h][i] + (float) acc1[h][i] * (1.0f / 128.0f) +
+                                              (float) acc2[h][i] * (1.0f / 16384.0f));
+                    score += d > 0.0f ? d : 0.0f;
+                }
+                out[qi * max_blocks + b] = score;
+            }
+        }
+    }
+}
+
+// cached per-prompt key codes (sized to reach * IQ_ROW); grown on demand
+static bool qsa_i8_keys(int8_t** codes, float** scale, int64_t* rows, int64_t want, void* stream) {
+    if (want <= *rows) return true;
+    if (*codes) cudaFree(*codes);
+    if (*scale) cudaFree(*scale);
+    *codes = nullptr;
+    *scale = nullptr;
+    *rows = 0;
+    if (cudaMalloc((void**) codes, (size_t) want * IQ_ROW) != cudaSuccess) {
+        *codes = nullptr;
+        *scale = nullptr;
+        return false;
+    }
+    if (cudaMalloc((void**) scale, (size_t) want * sizeof(float)) != cudaSuccess) {
+        cudaFree(*codes);
+        *codes = nullptr;
+        return false;
+    }
+    *rows = want;
+    (void) stream;
+    return true;
+}
+
 #endif  // __HIPCC__
 
 // the tail block n_bid of each query: exactly block_scores_kernel's arithmetic for that block
@@ -3450,6 +3607,32 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
             return true;
         }
         return block_scores_simt(pooled, dead, q_idx, steps, nq, max_blocks, reach, scores, (cudaStream_t) stream, rdna2);
+    }
+    static const bool i8_env = [] {
+        const char* v = std::getenv("STRATA_SELECT_I8");
+        return v != nullptr && v[0] == '1';
+    }();
+    if (i8_env) {
+        const int64_t i8_reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
+        static int8_t* s_codes = nullptr;
+        static float* s_scale = nullptr;
+        static int64_t s_rows = 0;
+        if (qsa_i8_keys(&s_codes, &s_scale, &s_rows, i8_reach, stream)) {
+            const unsigned th = 256;
+            qsa_split_keys_i8_kernel<<<(unsigned) ((i8_reach + th - 1) / th), th, 0, (cudaStream_t) stream>>>(
+                pooled, i8_reach, s_codes, s_scale);
+            const int64_t i8_per = (int64_t) 4 * WITER * 16;
+            const dim3 i8_grid((unsigned) ((i8_reach + i8_per - 1) / i8_per), (unsigned) ((nq + WQT - 1) / WQT));
+            block_scores_wmma_i8_kernel<<<i8_grid, 128, 0, (cudaStream_t) stream>>>(
+                s_codes, s_scale, q_idx, steps, nq, max_blocks, i8_reach, scores);
+            block_scores_tail_kernel<<<(unsigned) nq, 32, 0, (cudaStream_t) stream>>>(dead, q_idx, steps, max_blocks, scores);
+            const cudaError_t i8_e = cudaGetLastError();
+            if (i8_e != cudaSuccess) {
+                std::fprintf(stderr, "qsa_block_scores (i8): %s\n", cudaGetErrorString(i8_e));
+                std::exit(1);
+            }
+            return true;
+        }
     }
     if (!wmma_on || !sel_gfx12_device()) return false;
     {
