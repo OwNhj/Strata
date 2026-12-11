@@ -289,7 +289,7 @@ __global__ void __launch_bounds__(256) gr_write_norm_rs_kernel(float* __restrict
         if (xn16_lo) xn16_lo[xo + d] = bf_lo(x, h);
     }
 }
-#if !defined(__HIPCC__)
+#if 1  // 2026-12-11 port: one-block-per-token HC write compiles for HIP too
 // K9-C2 (STRATA_PF_FUSE_COMBINE_WRITE / STRATA_PF_FUSE_INJECT): 1-block-per-token deterministic HC write + next norm.
 // - Reads bo ONCE (instead of HC=4x) when FUSE_COMBINE=false.
 // - Fuses moe_combine directly into bo_v[GRW_PER4] registers when FUSE_COMBINE=true (0 bo DRAM traffic; bit-exact
@@ -3611,7 +3611,11 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
 }
 bool pf_fuse_combine_write_on() {
 #if defined(__HIPCC__)
-    return false;
+    static const int hip_env = [] {
+        const char* v = std::getenv("STRATA_PF_FUSE_COMBINE_WRITE");
+        return v && v[0] ? (v[0] != '0' ? 1 : 0) : 0;
+    }();
+    return hip_env != 0;   // 2026-12-11 A/B, default off
 #else
     static const int env = [] {
         const char* v = std::getenv("STRATA_PF_FUSE_COMBINE_WRITE");
@@ -3624,7 +3628,7 @@ void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_l
                       float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo, int64_t ldx, bool f16img) {
     if (T <= 0) return;
     const int64_t eff_ldx = ldx ? ldx : D;
-#if !defined(__HIPCC__)
+#if 1  // 2026-12-11 port
     if constexpr ((N & 3) == 0) {
         if (pf_fuse_combine_write_on() && T >= 64 && (eff_ldx & 3) == 0 &&
             (((uintptr_t) R | (uintptr_t) bo | (uintptr_t) w_norm_next) & 15u) == 0 &&
