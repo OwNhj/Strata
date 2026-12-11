@@ -102,3 +102,35 @@ __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a, true, b, c, false);
 
 下一步：不再用阶段标记拆内部，改为给 scorer 单独建微基准；
 优化方向回到「减少每 key 的 split3+pack 重复计算」和「提高 query 覆盖」。
+
+## 定稿设计：打分器按 traffic 建模（2026-12-11 19:2x）
+
+两条独立实测把方向锁死了：
+
+1. 矩阵核打分器 vs SIMT warp：**只快 13%**（38.6 s vs 44.6 s @525K）→ 不是算力问题。
+2. 两者共同的开销是**读 `pooled` key**；而 SIMT 版本根本不做 split3，
+   所以 split3 也不是主因（否则它会慢得多）。
+
+⇒ 打分器的成本 ≈ **key 内存流量**。按 2D 分块建模（`T`=query 数，`B`=块数，key 每行 768 B）：
+
+```
+traffic ≈ (T/16)·B·768 + (B/256)·T·768
+188K prompt: 11,750 × 12.6 MB + 64 × 144 MB ≈ 148 + 9.3 ≈ 157 GB
+```
+
+把 CTA 的 query 覆盖从 **16 提到 32**，第一项直接减半：
+
+```
+traffic ≈ (188K/32)·12.6 MB + 9.3 ≈ 74 + 9.3 ≈ 83 GB   → 约 2× 改善
+```
+
+**卡点**：queries 在 LDS 里是 bf16 三段 = 52 KB / 16 query，32 个装不下（上限 64 KB）。
+
+**解法**：queries 在 LDS 里改存 **int8 三段**（128 B/query/head），
+16→32 个 query 只要 49 KB，装得下；打分改用 gfx12 的
+`__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12`（IU8 峰值是 fp16 的 2 倍，
+正好抵消精度分解带来的 6 个乘积）。参考实现：
+`moe_fused_iq.cu:2172-2176`（IU8 包装 + gfx12 片段布局）。
+
+预期：`qsa select` 5.8 s → ~3 s（188K），PP +5%；525K 时占比更高，收益更大。
+验收：选中集合与现路径 recall@k ≥ 99%，且位级可回滚（开关默认关）。
