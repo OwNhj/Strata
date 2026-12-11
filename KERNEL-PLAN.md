@@ -658,3 +658,31 @@ gr_write(Rc, bo, inj)   -> R             // 写回 1.34 GB
 
 要么继续压 hc 其余五段（mix 2,018 / up 1,017 / down 745 / inject 538），
 要么就把这条结论固化：**在 HIP 上把默认值翻开的收益是 +3.4%，且 bit-exact**。
+
+## Round 8：系统性扫描「上游写了但 HIP 没编」的内核
+
+`grep` 了 `engine/src/prefill/` 里所有 `#if !defined(__HIPCC__)` 块内的 `__global__`：
+
+| 内核 | 文件 | 可移植性 | 结论 |
+|---|---|---|---|
+| `gr_write_norm_rs_tok_kernel` | kernels.cu | 纯 `__ldg` | ✅ **已移植 → PP +3.4%，bit-exact** |
+| `gdn_out_norm_warp4_kernel` | kernels.cu:2672 | **纯 C++（0 处 wmma/asm）**，注释称 bitwise parity | ⚠️ 已移植，**实测中性** |
+| `gdn_chunk_wmma_kernel` | gdn_chunk.cu:242 | 用 `nvcuda::wmma`，需换成 `__builtin_amdgcn_wmma_*` | ⏳ 真正的下一个候选（GDN 合计 ~10%） |
+| `bf16_to_f16/f32_kernel` | gemm.cu | 纯转换 | 未测（小） |
+| `quant_16_to_mxfp8` 等 | gemm_mxfp8.cuh | MXFP8 专用 | 不适用 gfx12 |
+
+### warp4 的实测（`STRATA_GDN_NORM_WARP=1`，188K）
+
+| 配置 | PP | gdn 段 | gdn out proj |
+|---|---:|---:|---:|
+| 基线 | 3,653 | 2,503 ms | 754 ms |
+| **warp4** | **3,629** | 2,499 ms | 753 ms |
+
+**中性**（差在噪声内）。它的注释说「4× fewer blocks, 4× ILP」—— 说明这一段的瓶颈根本不是 block 数/ILP，而是带宽，
+所以块数减 4 倍也换不来东西。这与前面在 hc 上得到的结论一致。
+
+### 现状
+
+- 已落地并验证的收益：**PP +3.4%**（hc write 的 tok 版，bit-exact，env 默认关）
+- 下一个真候选：`gdn_chunk_wmma_kernel`（GDN 合计 2499+1873+753 = 5,125 ms = 10%），
+  但它要 `nvcuda::wmma` → gfx12 `__builtin_amdgcn_wmma_*` 重写，且注释自己标了 **not bit-exact**（需 parity 测试）
