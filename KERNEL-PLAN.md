@@ -400,3 +400,40 @@ goal 已改写成新目标并 resume。选它的理由（全是本会话实测�
    不赌算力，赌的是把这些逐元素转换从内层拿掉。
 
 验收：`qsa attn` −20% 以上（PP ≥2%），对拍 greedy 输出一致或首 token KL ≤ 0.002。
+
+## Round 7：IU8 P·V 也证伪；按用户提示转 Basalt 参考
+
+### IU8 P·V 实测（已在 188K 验证后回滚）
+
+| 配置 | qsa attn | PP |
+|---|---:|---:|
+| 基线 fp16 WMMA + 逐元素转换 | 18,022 ms | 3,653 |
+| **IU8（p 两段 int8，无内层转换）** | **18,026 ms** | 3,633 |
+
+**零变化**。attention 的三次尝试（PA_FAST 减半 MMA、int8-TC、IU8 P·V）全部无效
+⇒ 该阶段同样不是 ALU/转换/MMA 受限，**是数据流结构的问题**。补丁已回滚、重新编译通过。
+
+### Basalt 侦察结论（git clone 到 /media/seirin/HDD500G/basalt，`fe453b1`）
+
+Basalt 的 README 自述：**fork 自 Strata**，并吸收了 Infernix / NInfer 的核。它把模型专属核放在
+`src/models/qwen4exp/kernels/`（**63 个 .cu，1.8 MB**）—— 我们这棵树里**一个都没有**（`grep hc_ / attn_chain / kv_k8` 全空）。
+
+| Basalt 文件 | 对应我们的开销（188K 实测） |
+|---|---|
+| `hc_fused.cu`（2580 行）+ `hc_fused_a3b.cu`（7 行，**A3B 就是我们的形状**） | **hc 六段合计 15.4%** |
+| `attn_chain_kernel.cuh` / `attn_chain_bound.cuh` | qsa attn 35% |
+| `kv_k8v5.cu` | 我们用 k8v4，它已到 k8v5 |
+| `dense_sk/tc/w8a8.cu` | dense GEMM 全在 hipBLASLt fallback |
+
+### 可移植性判断
+
+- **`attn_chain_kernel.cuh`：不可直接移植**。它是 Blackwell 专用 megakernel（mbarrier + cp.async 流水 +
+  sm_120 张量核 + PDL），HIP 没有对应原语，等于重写。
+- **`hc_fused`：值得移植的是它的「融合结构」而不是代码**。Basalt 把 hyper-connection 的读/写
+  与 router 收进**一个** kernel；我们现在拆成 6 段（`hc write`、`hc read`、`read: mix/up/down+silu/inject`），
+  实测占 15.4%。融合本身是纯数据流重排，不依赖 Blackwell 指令。
+
+### 下一轮目标
+
+读 `hc_fused.cu` 的融合边界（它把哪几段并成一段、中间态放哪里），然后在 HIP 上做同样的重排，
+目标：hc 六段 15.4% → ≤8%（PP +5% 量级）。
