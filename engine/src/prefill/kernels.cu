@@ -3631,6 +3631,18 @@ void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_l
                       float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo, int64_t ldx, bool f16img) {
     if (T <= 0) return;
     const int64_t eff_ldx = ldx ? ldx : D;
+    {   // 2026-12-11 (temporary): why the one-block-per-token write is taken or not
+        static const bool hc_dbg = std::getenv("STRATA_HC_DBG") != nullptr;
+        if (hc_dbg) {
+            std::fprintf(stderr, "[hc-dbg] T=%lld ldx=%lld ldxOK=%d p15=%d xn16ok=%d xnlo=%d on=%d alignR=%llu alignBo=%llu alignW=%llu\n",
+                         (long long) T, (long long) eff_ldx, (int) ((eff_ldx & 3) == 0),
+                         (int) ((((uintptr_t) R | (uintptr_t) bo | (uintptr_t) w_norm_next) & 15u) == 0),
+                         (int) ((((uintptr_t) xn16) & 7u) == 0), (int) (xn16_lo != nullptr),
+                         (int) pf_fuse_combine_write_on(),
+                         (unsigned long long) ((uintptr_t) R & 15u), (unsigned long long) ((uintptr_t) bo & 15u),
+                         (unsigned long long) ((uintptr_t) w_norm_next & 15u));
+        }
+    }
 #if 1  // 2026-12-11 port
     if constexpr ((N & 3) == 0) {
         if (pf_fuse_combine_write_on() && T >= 64 && (eff_ldx & 3) == 0 &&
