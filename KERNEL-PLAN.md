@@ -450,3 +450,19 @@ Basalt 的 README 自述：**fork 自 Strata**，并吸收了 Infernix / NInfer 
 因为它要改权重加载路径，属于独立改动。
 
 第一步（下一轮）：把 `HcDown → HcUp → HcMix` 三段合成一个核，中间态放 smem，实测 15.4% 里能吃掉多少。
+
+### hc 融合的可行性评估（第三步侦察，结论：高难度）
+
+读 `prefill.cpp:5580-5700` 的 hc 路径，它不是「5 个独立 pass」那么简单，而是和 GR/norm 纠缠在一起：
+
+- `gr_norm_rs` / `gr_norm`（norm 与 GR 融合）
+- `bf16_proj` 或两条专用路：`gemm.bf16_hcd_exact`（STRATA_HCD_EXACT）、`strata_pf_hcdown_bf16`（STRATA_PF_HCDOWN，把 down 与 inject 两个投影**已融合**成一个核）
+- `gr_silu` 夹在中间
+- 再往上还有 `ldx`（hc_pad / xf16 / xn16_lo）、`loop_on`（looped adapter）、`tap_block_`（DFlash2 隐藏态分流）等条件分支
+
+**注意**：`strata_pf_hcdown_bf16` 说明上游**已经做过一次 down+inject 的融合**，还留了开关。
+也就是说这一块不是没人优化过，剩下的空间是「把 silu/up/mix 也并进去」，而那条路上全是
+`need_mixed_f32`、`loop_on`、`xf16` 这些会改变语义的分支。
+
+**判断：hc 融合的收益上限 15.4%，但要动的是一段充满运行时语义分支的稠密代码，
+回归风险远高于前面几次 kernel 级改动。要继续，需要先有一份完整的语义矩阵（哪些条件下哪条路走）。**
