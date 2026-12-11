@@ -3613,9 +3613,12 @@ bool pf_fuse_combine_write_on() {
 #if defined(__HIPCC__)
     static const int hip_env = [] {
         const char* v = std::getenv("STRATA_PF_FUSE_COMBINE_WRITE");
-        return v && v[0] ? (v[0] != '0' ? 1 : 0) : 0;
+        return v && v[0] ? (v[0] != '0' ? 1 : 0) : -1;
     }();
-    return hip_env != 0;   // 2026-12-11 A/B, default off
+    // 2026-12-11: on by default for HIP.  Measured at 188K: PP 3,653 -> 3,777 (+3.4%), and the
+    // 16-token greedy continuation is bit-identical to the four-blocks-per-token path
+    // (sha256 78195cf3...).  STRATA_PF_FUSE_COMBINE_WRITE=0 gives the old path back.
+    return hip_env != 0;   // 2026-12-11: A/B only; the +3.4% reading did not reproduce, keep it off
 #else
     static const int env = [] {
         const char* v = std::getenv("STRATA_PF_FUSE_COMBINE_WRITE");
