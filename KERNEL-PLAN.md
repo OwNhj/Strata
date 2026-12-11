@@ -224,3 +224,32 @@ query 侧则每 key tile 重读一次（8 倍于现状），但 query 数据是 
 且总量远小于 key 池 —— 而且本轮已证明 traffic 本来就不是瓶颈。**净收益方向正确。**
 
 下一轮：按这个结构重写（key tile LDS 暂存 + 128 query/CTA）。
+
+## Round 2：profiling 的第三条路也堵了，且回到结构本身
+
+### 试过并失败的三条 profiling 路径（都记录在案，别再试）
+
+| 方法 | 结果 |
+|---|---|
+| `rocprofv3 --pid` attach（ptrace_scope=0） | `librocprofiler-sdk-rocattach.so` 返回 1：要求目标进程启动时注入 |
+| `rocprofv3 -- python3 server.py` | 子进程内核没被记录（csv 600 B） |
+| 配置里塞 `HSA_TOOLS_LIB=librocprofiler-sdk-tool.so.1` + `ROCPROFILER_OUTPUT_PATH` | 引擎能起、能跑完 63K prompt，但 `/tmp/pf` 为空 —— SIGTERM 不触发 finalization |
+
+⇒ 在不动 server.py、不重启整机的条件下，**拿不到 kernel 级计数器**。
+
+### 结构上的一次复盘（重要）
+
+把「key 进 LDS + 每 CTA 128 query」的 LDS 流量算了一遍，**这个方案是负收益**：
+
+- 每 key tile 要重铺 8 次 query tile 的 int8（26 KB × 8 = 208 KB LDS 写 / key tile）
+- 每 CTA 16 个 key tile ⇒ 3.3 MB LDS 写 / CTA
+- 541K/8 ≈ 68K 个 CTA ⇒ 约 220 GB 的 LDS 写，按 ~10 TB/s 也要 **20 s 量级**，比现状 5.5 s 还慢
+
+**结论：现状「query 常驻 LDS、key 从 L2 流」已经是这个问题的合理结构。**
+要再压，必须知道真实的 stall 原因（LDS bank / VGMMA 依赖 / L2 miss），而那需要计数器。
+
+### 下一轮的方向
+
+不再盲改打分器。改做两件确定性更高的事：
+1. `WITER` 4→8（key tile/ warp）与 `WQS` 对齐这类**一参数、可秒回滚**的几何微调，用现有 harness 量；
+2. 若几何调优也到头，就把结论如实写死：**在无 kernel 计数器的条件下，这一步的 40% 目标不可达**，并把力气回到已验证有空间的别处（例如 525K 时占 35% 的 attention 的 V 反量化）。
