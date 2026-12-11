@@ -563,3 +563,37 @@ gr_write(Rc, bo, inj)   -> R             // 写回 1.34 GB
 
 把 `gr_mix_r`（4.1%）和 `gr_write`（5.0%）两个核的实现并排读：我们的 tiling vs Basalt 的
 `DOWN_BLOCKS/UP_COLS/warp_sum` 那套，找出第一个可改的具体点。
+
+## Round 4：hc write 的消融成功归因，并找到具体浪费
+
+### 消融（跳过 `gr_write_norm_rs_kernel` 的这次发射）
+
+| 配置 | hc write 段 | GPU timeline | PP |
+|---|---:|---:|---:|
+| 正常 | 2,565 ms | 51,208 ms | 3,653 |
+| **跳过这次发射** | **113 ms** | 49,360 ms | **3,776** |
+
+⇒ ① 这次阶段归因**是对的**（前两次错在别的段）；② 这一个核的完整上限就是 **PP +3.4%**，
+正好等于 goal 的验收线；③ 其余 113 ms 是同一阶段里别的活。
+
+### 它为什么这么慢：读 `prefill/kernels.cu:207` 的 `gr_write_norm_rs_kernel`
+
+每个 block 处理 **一个 (t, c)**，即一条 token 的一个 stream：
+
+```
+读 R[t][c] (8 KB) + 读 bo[t] (8 KB) + 读 w[c] (8 KB)
+写 R[t][c] (8 KB) + 写 xn16 (4 KB)
+另加：整行先写进 __shared__ xs[N]（8 KB LDS 写），再读回来做数平方和
+```
+
+两个浪费点：
+
+1. **同一个 token 的 4 个 stream 各起一个 block**，于是 `bo[t]`（8 KB）被读 **4 遍**；
+   每个 token 实际搬 4×24 KB = 96 KB，而理论只要 48 KB ⇒ **2× 冗余**。
+2. **`xs[N]` 这趟 shared 往返**（8 KB 写 + 8 KB 读 + 一次 `__syncthreads`）纯粹为了保住
+   数平方和的**标量求和顺序**（注释 #6776：顺序一变 `rs` 末位就变、BF16 near-tie 会翻）。
+
+### 下一轮的改法
+
+把**一个 token 的 4 个 stream 并进一个 block**：`bo[t]` 只读一次，R 的 4 行一次读写完。
+预期这一核 2.45 s → ~1.3 s，PP +1.5~1.7%。`xs` 的 shared 往返先保留（保位精确），只动 block 粒度。
