@@ -179,3 +179,23 @@ traffic ≈ (188K/32)·12.6 MB + 9.3 ≈ 74 + 9.3 ≈ 83 GB   → 约 2× 改善
 
 在写 200 行新核之前，先用一个 ~40 行的**最小 IU8 验证核**钉死符号语义与片段布局
 （固定输入、结果与 CPU 参考比对），否则后面所有数字都不可信。这是下一轮的第一件事。
+
+## Round 1 关键进展：IU8 的布局与符号已经用最小核钉死了 ✅
+
+写了 `tools/iu8_wmma_probe.cu`（~55 行，hipcc 直编），用固定随机输入比对 CPU 参考：
+
+```
+/opt/rocm/core-10.2/bin/hipcc --offload-arch=gfx1201 tools/iu8_wmma_probe.cu -o /tmp/iu8test && /tmp/iu8test
+=> layout A[l]B[g*8+i][l]: match 256 / 256
+```
+
+**结论（可直接照写，不用再猜）**：
+
+| 项 | 结果 |
+|---|---|
+| 片段布局 | 与 bf16 版**完全一致**：A lane l 取 `A[l][g*8+i]`，B lane l 取 `B[g*8+i][l]`，D lane l 存 `D[g*8+i][l]`（l=lane&15, g=lane>>4, i=0..7） |
+| 操作数宽度 | gfx12 每个 lane 8 个 int8 = `int2e`（2 个 32-bit 字） |
+| 累加器 | `int8e`（8 个 int32） |
+| 调用 | `__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a, true, b, c, false)`，`(true,true)` 与有符号 int8 点积一致（256/256 精确匹配） |
+
+⇒ 之前担心的「符号语义不确定」风险已消除。下一轮直接写 int8 三段打分器。
