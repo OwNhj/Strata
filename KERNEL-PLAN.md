@@ -134,3 +134,20 @@ traffic ≈ (188K/32)·12.6 MB + 9.3 ≈ 74 + 9.3 ≈ 83 GB   → 约 2× 改善
 
 预期：`qsa select` 5.8 s → ~3 s（188K），PP +5%；525K 时占比更高，收益更大。
 验收：选中集合与现路径 recall@k ≥ 99%，且位级可回滚（开关默认关）。
+
+## 又一个被实验否掉的假设：sel_batch（2026-12-11 19:5x）
+
+`sel_batch` = 一次打分 sweep 覆盖的 query 数（默认 256，scratch = sel_batch × max_blocks × 4 B）。
+按 traffic 模型，把它提到 1024 应该让 key 池被扫的次数降到 1/4。加了 `STRATA_SELECT_BATCH` 开关实测：
+
+| sel_batch | qsa select（整段） | PP |
+|---|---:|---:|
+| 256 | 5,737 ms | 3,641 tok/s |
+| **1024** | **5,540 ms** | 3,653 tok/s |
+
+**只有 −3.4%**，远不到模型预测的量级 ⇒ key 流量也不是主因（key 池 12.6 MB 本来就在 L2 里，
+重复读几乎免费）。假设划掉。
+
+剩下能解释这 5.5 s 的只有：**occupancy / 延迟**（LDS 52 KB 把 wave 数压到 ~5/SIMD，
+每 lane 的 32 B 跨步读 + WMMA 依赖链）。
+下一步：把 LDS 占用降下来（int8 两段 → 26 KB）先把 wave 数翻上去，而不是指望减少流量。
