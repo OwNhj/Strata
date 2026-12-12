@@ -1346,3 +1346,21 @@ That is the first variant that can actually win, and it only needed: padded shar
 
 Remaining gap to the ceiling: 3.5x. Next levers: 32x64 warp tile with 8 accumulators inside the same staging
 (computed but the timing print was mangled, retest), a 128-wide K chunk, and the grouped scheduling.
+
+### round 4: the 32x64 tile is slower, and the reason is bandwidth, not the ISA
+
+| kernel | block tile | LDS/block | M=8192 TFLOP/s |
+|---|---|---:|---:|
+| J | 64 x 128 | 30 KB | **118.6** |
+| K | 64 x 256 | 51 KB | 100.7 |
+| instruction ceiling | - | - | 415 |
+
+K has better reuse per staged byte but only one block per CU (51 KB of shared), so it loses. J is the current best.
+
+Working the traffic out for J: every block stages (64 + 128) x 2048 = 393 KB and there are 512 blocks, so 201 MB
+move in 0.145 ms = **1.4 TB/s**. That is the wall J is sitting on, not the matrix core.
+
+What that implies: FLOP/byte for a BM x BN tile is 2*BM*BN/(BM+BN), so 1.4 TB/s caps a 64x128 tile at about
+85 TFLOP/s unless the repeated panels hit cache. The next step is therefore not another tile shape but **L2-aware
+block ordering**: run all the blocks that share a B panel next to each other so the second and later ones read it
+from L2 instead of DRAM. That is the standard grouped-GEMM swizzle and it is missing entirely right now.

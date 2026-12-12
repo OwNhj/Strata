@@ -591,6 +591,7 @@ int main() {
     });
     std::printf("iu8 tuned     : %8.3f ms   %7.1f GFLOP/s\n", t_tuned, (2.0*M*N*K) / t_tuned / 1e6);
     std::printf("iu8 j 32x32   : %8.3f ms   %7.1f GFLOP/s\n", t_j, (2.0*M*N*K) / t_j / 1e6);
+    std::printf("iu8 k 32x64   : %8.3f ms   %7.1f GFLOP/s\n", t_k, (2.0*M*N*K) / t_k / 1e6);
     {
         const double mmas = (double) peak_blocks * (256 / 32) * peak_iters * 8;
         const double ops = mmas * 8192.0;
@@ -601,12 +602,12 @@ int main() {
     const double flops = 2.0 * M * N * K;
     std::printf("shape M=%d N=%d K=%d  (%.1f MFLOP)\n", M, N, K, flops / 1e6);
     std::printf("simt int8 dot : %8.3f ms   %7.1f GFLOP/s\n", t_simt, flops / t_simt / 1e6);
-    std::printf("iu8 wmma      : %8.3f ms   %7.1f GFLOP/s\n", t_iu8, flops / t_iu8 / 1e6);
-    std::printf("iu8 pipelined : %8.3f ms   %7.1f GFLOP/s\n", t_pipe, flops / t_pipe / 1e6);
-    std::printf("iu8 lds       : %8.3f ms   %7.1f GFLOP/s\n", t_lds, flops / t_lds / 1e6);
-    std::printf("iu8 optimised : %8.3f ms   %7.1f GFLOP/s\n", t_opt, flops / t_opt / 1e6);
-    std::printf("iu8 regblock  : %8.3f ms   %7.1f GFLOP/s\n", t_reg, flops / t_reg / 1e6);
-    std::printf("iu8 wide 64x64: %8.3f ms   %7.1f GFLOP/s\n", t_wide, flops / t_wide / 1e6);
+    std::printf("iu8 wmma      : %8.3f ms   %7.1f GFLOP/s\n", t_iu8, (2.0*M*N*K) / t_iu8 / 1e6);
+    std::printf("iu8 pipelined : %8.3f ms   %7.1f GFLOP/s\n", t_pipe, (2.0*M*N*K) / t_pipe / 1e6);
+    std::printf("iu8 lds       : %8.3f ms   %7.1f GFLOP/s\n", t_lds, (2.0*M*N*K) / t_lds / 1e6);
+    std::printf("iu8 optimised : %8.3f ms   %7.1f GFLOP/s\n", t_opt, (2.0*M*N*K) / t_opt / 1e6);
+    std::printf("iu8 regblock  : %8.3f ms   %7.1f GFLOP/s\n", t_reg, (2.0*M*N*K) / t_reg / 1e6);
+    std::printf("iu8 wide 64x64: %8.3f ms   %7.1f GFLOP/s\n", t_wide, (2.0*M*N*K) / t_wide / 1e6);
     std::printf("speedup       : %8.2fx (wide vs simt)\n", t_simt / t_wide);
     return 0;
 }
