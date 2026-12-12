@@ -1735,3 +1735,19 @@ What is left, measured on build/q4_lite/native_i8_parity with STRATA_IU8_EXPERT=
 Next: make native_i8_parity the loop - it costs about a minute per iteration instead of an engine restart - and
 drive it until the carved case passes; the N8 bit-identity check has to be excluded or redefined for this path,
 with the reasoning written down, not silently skipped.
+
+## 2026-12-12: only the carved-tile case is still numerically wrong
+
+break -> continue in the tile guards (a skipped tile must not abandon the warp-s second tile, since t = 0 and
+t = 1 cover different entry groups). The failure picture is now clean:
+
+  STRATA_IU8_EXPERT=0 : native_i8_parity: all ok
+  STRATA_IU8_EXPERT=1 : 860 relative-RMS failures, and EVERY one of them is ecarved tm 3e (BM = 48 with a group
+                        that does not fill the tile); plus 2151 bit-identity failures on the N8 slices.
+
+So the ordinary shapes already agree with grouped inside the 5e-3 tolerance; the only real error left is the carved
+shape. Best hypothesis: carving bounds the ROWS of a group (nr, max_rows), not its entries, so my (entry < nv)
+guard is guarding the wrong axis there - the panels for rows past nr are stale, and on a carved call those rows
+are the ones that get read.
+
+Branch at /tmp/i8_expert_iu8_wip3.cuh. The harness loop costs about a minute per iteration.
