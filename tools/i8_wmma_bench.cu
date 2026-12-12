@@ -339,6 +339,64 @@ __global__ void __launch_bounds__(256) mma_peak_kernel(int iters, int* __restric
     if (t == 0x7fffffff) out[threadIdx.x] = t;
 }
 
+
+// ---- I: the tuned GEMM. 256 threads = 8 warps arranged 4 (M) x 2 (N); block tile 64 M x 128 N;
+// warp tile 16 M x 64 N = 4 accumulators. A and B panels (64-wide K chunk) are double buffered in shared, so
+// there is one __syncthreads per 64-wide panel and the next panel loads while the current one computes.
+constexpr int I_KC = 64, I_BM = 64, I_BN = 128;
+__global__ void __launch_bounds__(256) iu8_tuned_kernel(const int8_t* __restrict__ a, const int8_t* __restrict__ w,
+                                                        int M, int N, int K, int* __restrict__ out) {
+    constexpr int I_S = I_KC + 16;   // padded row stride: without it every 16th lane hits the same bank
+    __shared__ int8_t sA[2][I_BM * I_S];
+    __shared__ int8_t sB[2][I_BN * I_S];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int g = lane >> 4, l = lane & 15;
+    const int mw = warp >> 1, nw = warp & 1;          // 4 M warps x 2 N warps
+    const int mt = blockIdx.y * I_BM, nt = blockIdx.x * I_BN;
+
+    auto stage = [&](int buf, int kc) {
+        for (int i = tid; i < (I_BM + I_BN) * (I_KC / 16); i += 256) {
+            const int row = i / (I_KC / 16), pc = (i % (I_KC / 16)) * 16;
+            if (row < I_BM)
+                *reinterpret_cast<int4*>(&sA[buf][row * I_S + pc]) =
+                    *reinterpret_cast<const int4*>(&a[(size_t) (mt + row) * K + kc + pc]);
+            else
+                *reinterpret_cast<int4*>(&sB[buf][(row - I_BM) * I_S + pc]) =
+                    *reinterpret_cast<const int4*>(&w[(size_t) (nt + row - I_BM) * K + kc + pc]);
+        }
+    };
+
+    i8v8 acc[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) acc[j] = i8v8{0,0,0,0,0,0,0,0};
+
+    stage(0, 0);
+    __syncthreads();
+    for (int kc = 0; kc < K; kc += I_KC) {
+        const int buf = (kc / I_KC) & 1;
+        if (kc + I_KC < K) stage(buf ^ 1, kc + I_KC);   // the next panel loads while this one computes
+        const int8_t* arow = &sA[buf][(mw * 16 + l) * I_S];
+        const int8_t* brow = &sB[buf][(nw * 64 + l) * I_S];
+#pragma unroll
+        for (int ks = 0; ks < I_KC; ks += 16) {
+            const i8v2 av = *reinterpret_cast<const i8v2*>(arow + ks + g * 8);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const i8v2 bv = *reinterpret_cast<const i8v2*>(brow + j * 16 * I_S + ks + g * 8);
+                acc[j] = wmma_i8(av, bv, acc[j]);
+            }
+        }
+        if (kc + I_KC < K) __syncthreads();
+    }
+    const int base = (mt + mw * 16 + g * 8) * N + nt + nw * 64 + l;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int b = base + j * 16;
+#pragma unroll
+        for (int e = 0; e < 8; ++e) out[b + e * N] = acc[j][e];
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -398,10 +456,14 @@ int main() {
     const float t_wide = time_it([&] {
         iu8_wide_kernel<<<dim3(N / 64, M / 64), 32>>>(da, dw, M, N, K, do3);
     });
+    const float t_tuned = time_it([&] {
+        iu8_tuned_kernel<<<dim3(N / I_BN, M / I_BM), 256>>>(da, dw, M, N, K, do3);
+    });
     const int peak_blocks = 1024, peak_iters = 4096;
     const float t_peak = time_it([&] {
         mma_peak_kernel<<<peak_blocks, 256>>>(peak_iters, do3);
     });
+    std::printf("iu8 tuned     : %8.3f ms   %7.1f GFLOP/s\n", t_tuned, (2.0*M*N*K) / t_tuned / 1e6);
     {
         const double mmas = (double) peak_blocks * (256 / 32) * peak_iters * 8;
         const double ops = mmas * 8192.0;

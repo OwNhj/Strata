@@ -1307,3 +1307,21 @@ would beat the shipping kernel by 2x.
 
 Next: 256-thread blocks, double-buffered shared panels with a 64-wide K chunk (32 syncs per pass instead of
 128), and a warp tile that keeps 8 accumulators fed from those panels.
+
+### round 2: the LDS versions were losing to bank conflicts
+
+| variant | TFLOP/s | note |
+|---|---:|---|
+| instruction ceiling (registers only) | 373.9 | 8 accumulators, no loads |
+| direct-load regblock, 32x64 warp tile | 59.8 | best so far |
+| LDS double-buffered, unpadded row stride | 30.5 | |
+| **same, row stride padded to KC+16** | **51.7** | +70 percent from the padding alone |
+
+The padded stride matters because a fragment read is 8 consecutive bytes at (row * stride): with stride = KC
+every 8th lane lands in the same bank group, an 8-way conflict on every operand read. Padding the row by 16
+bytes removes it and recovers most of what the direct-load version does without any staging at all.
+
+Still 16 percent of the instruction ceiling. The remaining levers, in the order they should be tried:
+1. warp tile 32x64 (8 accumulators) inside the LDS version, so each staged byte feeds twice the MMAs;
+2. a 128-wide K chunk: 16 barriers per pass instead of 32;
+3. two blocks worth of waves per CU (the 256-thread blocks leave room).
