@@ -401,7 +401,7 @@ __global__ void __launch_bounds__(256) iu8_tuned_kernel(const int8_t* __restrict
 
 // ---- J: warp tile 32 M x 32 N (2 A x 2 B = 4 accumulators), block 64 M x 128 N, 8 warps as 2 (M) x 4 (N).
 // Slightly less ILP than the 16x64 tile but better reuse per staged byte (1.0 operand loads per MMA vs 1.25).
-constexpr int J_KC = 64, J_BM = 64, J_BN = 128, J_S = J_KC + 16;
+constexpr int J_KC = 64, J_BM = 64, J_BN = 128, J_S = J_KC + 16, J_GM = 8;
 __global__ void __launch_bounds__(256) iu8_j_kernel(const int8_t* __restrict__ a, const int8_t* __restrict__ w,
                                                     int M, int N, int K, int* __restrict__ out) {
     __shared__ int8_t sA[2][J_BM * J_S];
@@ -409,7 +409,15 @@ __global__ void __launch_bounds__(256) iu8_j_kernel(const int8_t* __restrict__ a
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int g = lane >> 4, l = lane & 15;
     const int mw = warp >> 2, nw = warp & 3;          // 2 M warps x 4 N warps
-    const int mt = blockIdx.y * J_BM, nt = blockIdx.x * J_BN;
+    // swizzled order: group J_GM blocks along M before moving to the next N panel, so the B panel of a group
+    // is read once from DRAM and stays in L2 for the rest of the group
+    const int num_m = (M + J_BM - 1) / J_BM, num_n = (N + J_BN - 1) / J_BN;
+    const int bid = blockIdx.x;
+    const int group = J_GM;
+    const int bpm = (num_m + group - 1) / group;
+    const int m_idx = (bid % (bpm * num_n)) / num_n * group + (bid % bpm);
+    const int n_idx = (bid % (bpm * num_n)) % num_n + (bid / (bpm * num_n)) * num_n;
+    const int mt = min(m_idx, num_m - 1) * J_BM, nt = min(n_idx, num_n - 1) * J_BN;
     auto stage = [&](int buf, int kc) {
         for (int i = tid; i < (J_BM + J_BN) * (J_KC / 16); i += 256) {
             const int row = i / (J_KC / 16), pc = (i % (J_KC / 16)) * 16;
@@ -517,6 +525,66 @@ __global__ void __launch_bounds__(256) iu8_k_kernel(const int8_t* __restrict__ a
         }
 }
 
+
+// ---- L: 128 threads (4 warps) as 2 (M) x 2 (N), warp tile 32 M x 64 N = 8 accumulators per warp, same
+// 64x128 block tile and the same 30 KB of shared as J - so the LDS budget is unchanged but each warp has
+// twice the independent accumulators to hide the MMA issue latency.
+__global__ void __launch_bounds__(128) iu8_l_kernel(const int8_t* __restrict__ a, const int8_t* __restrict__ w,
+                                                    int M, int N, int K, int* __restrict__ out) {
+    __shared__ int8_t sA[2][J_BM * J_S];
+    __shared__ int8_t sB[2][J_BN * J_S];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int g = lane >> 4, l = lane & 15;
+    const int mw = warp >> 1, nw = warp & 1;          // 2 M warps x 2 N warps
+    const int mt = blockIdx.y * J_BM, nt = blockIdx.x * J_BN;
+    auto stage = [&](int buf, int kc) {
+        for (int i = tid; i < (J_BM + J_BN) * (J_KC / 16); i += 128) {
+            const int row = i / (J_KC / 16), pc = (i % (J_KC / 16)) * 16;
+            if (row < J_BM)
+                *reinterpret_cast<int4*>(&sA[buf][row * J_S + pc]) =
+                    *reinterpret_cast<const int4*>(&a[(size_t) (mt + row) * K + kc + pc]);
+            else
+                *reinterpret_cast<int4*>(&sB[buf][(row - J_BM) * J_S + pc]) =
+                    *reinterpret_cast<const int4*>(&w[(size_t) (nt + row - J_BM) * K + kc + pc]);
+        }
+    };
+    i8v8 acc[2][4];
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) acc[i][j] = i8v8{0,0,0,0,0,0,0,0};
+    stage(0, 0);
+    __syncthreads();
+    for (int kc = 0; kc < K; kc += J_KC) {
+        const int buf = (kc / J_KC) & 1;
+        if (kc + J_KC < K) stage(buf ^ 1, kc + J_KC);
+        const int8_t* arow = &sA[buf][(mw * 32 + l) * J_S];
+        const int8_t* brow = &sB[buf][(nw * 64 + l) * J_S];
+#pragma unroll
+        for (int ks = 0; ks < J_KC; ks += 16) {
+            i8v2 av[2], bv[4];
+#pragma unroll
+            for (int i = 0; i < 2; ++i) av[i] = *reinterpret_cast<const i8v2*>(arow + i * 16 * J_S + ks + g * 8);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) bv[j] = *reinterpret_cast<const i8v2*>(brow + j * 16 * J_S + ks + g * 8);
+#pragma unroll
+            for (int i = 0; i < 2; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) acc[i][j] = wmma_i8(av[i], bv[j], acc[i][j]);
+        }
+        if (kc + J_KC < K) __syncthreads();
+    }
+    const int base = (mt + mw * 32 + g * 8) * N + nt + nw * 64 + l;
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int b = base + i * 16 * N + j * 16;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) out[b + e * N] = acc[i][j][e];
+        }
+}
+
 }  // namespace
 
 int main() {
@@ -580,10 +648,13 @@ int main() {
         iu8_tuned_kernel<<<dim3(N / I_BN, M / I_BM), 256>>>(da, dw, M, N, K, do3);
     });
     const float t_j = time_it([&] {
-        iu8_j_kernel<<<dim3(N / J_BN, M / J_BM), 256>>>(da, dw, M, N, K, do3);
+        iu8_j_kernel<<<dim3((N / J_BN) * (M / J_BM)), 256>>>(da, dw, M, N, K, do3);
     });
     const float t_k = time_it([&] {
         iu8_k_kernel<<<dim3(N / K_BN, M / K_BM), 256>>>(da, dw, M, N, K, do3);
+    });
+    const float t_l = time_it([&] {
+        iu8_l_kernel<<<dim3(N / J_BN, M / J_BM), 128>>>(da, dw, M, N, K, do3);
     });
     const int peak_blocks = 1024, peak_iters = 4096;
     const float t_peak = time_it([&] {
@@ -591,6 +662,7 @@ int main() {
     });
     std::printf("iu8 tuned     : %8.3f ms   %7.1f GFLOP/s\n", t_tuned, (2.0*M*N*K) / t_tuned / 1e6);
     std::printf("iu8 j 32x32   : %8.3f ms   %7.1f GFLOP/s\n", t_j, (2.0*M*N*K) / t_j / 1e6);
+    std::printf("iu8 l 128thr  : %8.3f ms   %7.1f GFLOP/s\n", t_l, (2.0*M*N*K) / t_l / 1e6);
     std::printf("iu8 k 32x64   : %8.3f ms   %7.1f GFLOP/s\n", t_k, (2.0*M*N*K) / t_k / 1e6);
     {
         const double mmas = (double) peak_blocks * (256 / 32) * peak_iters * 8;

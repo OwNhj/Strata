@@ -1364,3 +1364,25 @@ What that implies: FLOP/byte for a BM x BN tile is 2*BM*BN/(BM+BN), so 1.4 TB/s 
 85 TFLOP/s unless the repeated panels hit cache. The next step is therefore not another tile shape but **L2-aware
 block ordering**: run all the blocks that share a B panel next to each other so the second and later ones read it
 from L2 instead of DRAM. That is the standard grouped-GEMM swizzle and it is missing entirely right now.
+
+### round 5: 128 threads with 8 accumulators is worse; and the machine drifts between runs
+
+Same run, M=8192:
+
+| kernel | warp tile | accs | TFLOP/s |
+|---|---|---:|---:|
+| J | 32x32 | 4 | **82.6** |
+| K | 32x64 | 8 | 66.6 |
+| L (new) | 32x64, 128 threads | 8 | 61.1 |
+| instruction ceiling | - | - | 406 |
+
+J was measured at 118.6 an hour earlier and reads 82.6 in this run, with the same source and the same binary
+layout. So the box drifts by ~30 percent between runs, and only comparisons inside one run mean anything.
+Inside this run J still wins: more threads staging the panels beats more accumulators per warp.
+
+Where that leaves the goal: best is 118.6 (29 percent of the ceiling) on its best run, 82.6 in this one.
+Eleven variants have been tried (block shapes, warp tiles, 4 vs 8 accumulators, 64 vs 256 threads,
+LDS vs direct loads, padded vs unpadded stride, swizzled vs linear order). The cluster is 60-120 TFLOP/s.
+What limits it: every operand byte has to come from somewhere, and the arithmetic intensity of a 64x128 tile
+is 85 FLOP/byte, so at the few-hundred GB/s the panels actually get, the matrix core cannot be fed past about
+this rate without much larger tiles - which do not fit in 64 KB of shared memory.
