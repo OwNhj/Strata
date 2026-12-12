@@ -1642,3 +1642,19 @@ percent was drift, exactly the kind of conclusion the measurement protocol exist
 The engine is back at the committed state (the branch is not in it), service restored and healthy. Before the
 branch goes in again, the first thing to print is which of NR and SM::BM is the blocker for the shapes this model
 actually launches - if the kernel is instantiated with NR = true or TM != 4, the guard has to change, not the code.
+
+## 2026-12-12: the patched kernel never runs - the active expert kernel is a different one
+
+Three probes, all with STRATA_IU8_EXPERT=1 and a full 63,483-token request:
+  - a printf inside the IU8 branch: never appeared;
+  - a printf at the top of i8_kernel guarded by the flag: never appeared;
+  - an UNCONDITIONAL printf at the top of I8Smem-s template scope in i8_kernel: never appeared either.
+
+So i8_kernel is not launched at all for this model, and every measurement I took of the IU8 path was measuring
+nothing. The reasons that fit: i8_expert_takes() turns the int8 expert path off unless state == 1, or the launch
+takes the tm == 8 branch (i8b_kernel) before the TM dispatch, or group_entries stays under kI8MinGroupEntries.
+
+Before any more IU8 work: find the kernel that actually runs - log it from native_expert_i8 on the host (tm, the
+template that was instantiated, the group sizes) rather than from device printf, then redo the A/B on THAT kernel.
+
+The engine file is reverted; service restored.
