@@ -1502,3 +1502,18 @@ The compute phase it will select is one piece of code for every quant type, beca
 Q5_K, Q6_K, Q8_0 and the rest to the same four things in shared memory: 32 int8 codes, m0/m1 per half,
 the float base and the float min. The IU8 loop reads those panels with 2-dword loads and replaces the 8 dp4a
 per (row, entry, block) with two 16-wide MMA steps, then applies the same (h0*m0 + h1*m1)*base*ax + min*sumA.
+
+## 2026-12-12: core still exact; the panel-layout parity harness is not right yet
+
+- scale core: EXACT (max err 1.9e-06 on |ref| 25.05) after restoring the per-row accumulators;
+- panel parity: 1024 int32 compared, all differ - my reference kernel indexes (row, entry) differently from the
+  IU8 kernel (lane = row on one side, lane = column on the other), so the harness itself is wrong. Not evidence
+  about the IU8 side.
+
+Two facts learned the hard way this round:
+1. gfx1201 has no V_DOT4: __builtin_amdgcn_sdot4 needs dot1-insts, which is gfx906. Fallen back to an explicit
+   four-byte dot in the harness. Worth checking what the engine-s STRATA_DP4A resolves to for gfx12, because if
+   it is emulated there too, the SIMT expert path is paying four multiplies per four values and the matrix core
+   has a much bigger headroom than the 107 TFLOP/s estimate suggested.
+2. The fragment offset in a uint32-indexed panel is g*2 dwords, not g*8 - the byte offsets in the earlier core
+   do not transfer.

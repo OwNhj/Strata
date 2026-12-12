@@ -63,7 +63,51 @@ __global__ void __launch_bounds__(32) iu8_blocked_kernel(const int8_t* __restric
         for (int i = 0; i < 8; ++i) accf[i] += (float) c[i] * as[(size_t) (mrow + i) * nblk + blk] * bsc;
     }
 #pragma unroll
-    for (int i = 0; i < 8; ++i) out[(size_t) (mt + g * 8 + i) * ldout + nt + l] = accf[i];
+    for (int i = 0; i < 8; ++i) out[(size_t) (mt + g * 8 + i) * ldout + nt + l] = accf[i];   // (one accumulator per lane holds a column strip)
+}
+
+
+// ---- the same arithmetic in the engine-s shared layout: each row is I8_LD = 36 dwords (32 codes + 4 pad),
+// and one sub-block (32 values) is 8 dwords at (row * 36 + blk * 8).  Two paths read that layout:
+//   simt_kernel: the 8 dp4a per (row, entry, block) that i8_row_t runs today;
+//   iu8_kernel : two 16-wide MMA steps per (row, entry, block) - the conversion this work is about.
+// Both must produce the same int32 for every (row, entry, block) before any scale is applied.
+__device__ __forceinline__ int dot4(int a, int b, int c) {
+    // gfx1201 has no V_DOT4 (that needs dot1-insts on gfx906), so the four bytes are multiplied explicitly.
+    int r = c;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) r += (int) (int8_t) ((a >> (8 * k)) & 0xFF) * (int) (int8_t) ((b >> (8 * k)) & 0xFF);
+    return r;
+}
+constexpr int I8_LD = 36;
+
+__global__ void __launch_bounds__(32) simt_panel_kernel(const uint32_t* __restrict__ W, const uint32_t* __restrict__ A,
+                                                        int rows, int entries, int* __restrict__ out) {
+    const int lane = threadIdx.x & 31;
+    const int r = blockIdx.y * 16 + lane;      // one row per lane
+    const int e = blockIdx.x * 16 + threadIdx.x;
+    if (r >= rows || e >= entries) return;
+    const int k0 = blockIdx.z * 8;             // one sub-block per blockIdx.z
+    const uint32_t* w = W + (size_t) r * I8_LD + k0;
+    const uint32_t* a = A + (size_t) e * I8_LD + k0;
+    int s0 = 0, s1 = 0;
+    for (int k = 0; k < 4; ++k) s0 = dot4((int) w[k], (int) a[k], s0);
+    for (int k = 4; k < 8; ++k) s1 = dot4((int) w[k], (int) a[k], s1);
+    out[((size_t) r * entries + e) * 4 + blockIdx.z] = s0 + s1;
+}
+
+__global__ void __launch_bounds__(32) iu8_panel_kernel(const uint32_t* __restrict__ W, const uint32_t* __restrict__ A,
+                                                       int rows, int entries, int* __restrict__ out) {
+    const int lane = threadIdx.x & 31;
+    const int g = lane >> 4, l = lane & 15;
+    const int e0 = blockIdx.x * 16, r0 = blockIdx.y * 16;   // 16 entries (M) x 16 rows (N)
+    const int k0 = blockIdx.z * 8;
+    // A[l][k]: entry e0+l, its 8 codes at the same offset; B[k][l]: row r0+l (the MMA wants B[k][n], n = lane)
+    const i8v2 av = *reinterpret_cast<const i8v2*>(A + (size_t) (e0 + l) * I8_LD + k0 + g * 2);
+    const i8v2 bv = *reinterpret_cast<const i8v2*>(W + (size_t) (r0 + l) * I8_LD + k0 + g * 2);
+    const i8v8 c = wmma_i8(av, bv, i8v8{0, 0, 0, 0, 0, 0, 0, 0});
+    // C[g*8+i][l] = entry e0+g*8+i, row r0+l
+    for (int i = 0; i < 8; ++i) out[((size_t) (r0 + l) * entries + (e0 + g * 8 + i)) * 4 + blockIdx.z] = c[i];
 }
 
 }  // namespace
@@ -110,5 +154,34 @@ int main() {
     }
     std::printf("M=%d N=%d K=%d blocks=%d  max abs err %.6g  max |ref| %.6g  %s\n", M, N, K, nblk, worst, scale,
                 worst <= scale * 1e-6 + 1e-6 ? "EXACT (int32 accumulation is exact)" : "MISMATCH");
+
+    // ---- panel-level parity: the engine-s shared layout, SIMT dp4a vs IU8
+    {
+        const int rows = 16, entries = 16, blocks = 4;
+        std::vector<uint32_t> hW((size_t) rows * I8_LD * blocks / 4), hA((size_t) entries * I8_LD * blocks / 4);
+        // one sub-block = 8 dwords at row*36 + blk*8; fill all of it with random codes
+        std::vector<uint32_t> bigW((size_t) rows * I8_LD * blocks), bigA((size_t) entries * I8_LD * blocks);
+        for (auto& v : bigW) v = (uint32_t) (rand() % 0x7f7f7f7f);
+        for (auto& v : bigA) v = (uint32_t) (rand() % 0x7f7f7f7f);
+        uint32_t *dW, *dA;
+        int *dS, *dI;
+        CKJ(hipMalloc(&dW, bigW.size() * 4));
+        CKJ(hipMalloc(&dA, bigA.size() * 4));
+        CKJ(hipMalloc(&dS, (size_t) rows * entries * 4 * sizeof(int)));
+        CKJ(hipMalloc(&dI, (size_t) rows * entries * 4 * sizeof(int)));
+        CKJ(hipMemcpy(dW, bigW.data(), bigW.size() * 4, hipMemcpyHostToDevice));
+        CKJ(hipMemcpy(dA, bigA.data(), bigA.size() * 4, hipMemcpyHostToDevice));
+        simt_panel_kernel<<<dim3(entries / 16, rows / 16, blocks), 32>>>(dW, dA, rows, entries, dS);
+        iu8_panel_kernel<<<dim3(entries / 16, rows / 16, blocks), 32>>>(dW, dA, rows, entries, dI);
+        CKJ(hipDeviceSynchronize());
+        std::vector<int> hS((size_t) rows * entries * 4), hI((size_t) rows * entries * 4);
+        CKJ(hipMemcpy(hS.data(), dS, hS.size() * 4, hipMemcpyDeviceToHost));
+        CKJ(hipMemcpy(hI.data(), dI, hI.size() * 4, hipMemcpyDeviceToHost));
+        int bad = 0;
+        for (size_t i = 0; i < hS.size(); ++i) if (hS[i] != hI[i]) ++bad;
+        std::printf("panel parity: %zu int32 compared, %d differ -> %s\n", hS.size(), bad, bad == 0 ? "IDENTICAL" : "MISMATCH");
+        (void) hW; (void) hA;
+    }
+
     return worst <= scale * 1e-6 + 1e-6 ? 0 : 1;
 }
