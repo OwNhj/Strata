@@ -1325,3 +1325,24 @@ Still 16 percent of the instruction ceiling. The remaining levers, in the order 
 1. warp tile 32x64 (8 accumulators) inside the LDS version, so each staged byte feeds twice the MMAs;
 2. a 128-wide K chunk: 16 barriers per pass instead of 32;
 3. two blocks worth of waves per CU (the 256-thread blocks leave room).
+
+### round 3: at a realistic M the tuned LDS kernel beats the shipping one
+
+Everything before this was measured at M=1024, which is too small to fill the machine. At M=8192:
+
+| kernel | M=1024 | M=8192 |
+|---|---:|---:|
+| instruction ceiling | 373 | 414 |
+| pipelined (direct loads) | 60.0 | 33.4 |
+| regblock (direct loads) | 58.7 | 47.8 |
+| **LDS 32x32 warp tile, padded stride, double buffered** | 53.6 | **119.8** |
+
+So the picture flips with M. The direct-load kernels were fast at M=1024 only because they had little work to
+do; the LDS kernel is the one that scales, and at M=8192 it reaches 119.8 TFLOP/s - above the ~107 TFLOP/s the
+shipping i8_expert.cuh works out to, and 29 percent of the 414 TFLOP/s instruction ceiling.
+
+That is the first variant that can actually win, and it only needed: padded shared rows (bank conflicts), a
+32x32 warp tile (reuse), double buffering (one barrier per 64-wide panel). Not 1.8x of hand written assembly.
+
+Remaining gap to the ceiling: 3.5x. Next levers: 32x64 warp tile with 8 accumulators inside the same staging
+(computed but the timing print was mangled, retest), a 128-wide K chunk, and the grouped scheduling.
