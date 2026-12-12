@@ -1268,3 +1268,20 @@ is 6.1 percent. Effort is high, the prize is at most ~3 percent.
 shared-memory staging at all: each warp re-reads its B rows from global for every M block (64 of them).
 Staging B once per block and reusing it across M is the next step, and it is the one that decides whether
 IU8 can clear the shipping kernel rather than merely match it.
+
+### LDS staging made it slower - the decisive number
+
+| path | M=1024 ms | GFLOP/s |
+|---|---:|---:|
+| SIMT naive | 1.650 | 1,302 |
+| IU8 one tile per warp | 0.122 | 17,637 |
+| **IU8 four tiles per warp + prefetch, no LDS** | **0.036** | **59,127** |
+| IU8 LDS-staged (16x256 block, 32-wide panels) | 0.071 | 30,145 |
+
+Staging through shared memory halved throughput: 2 syncs per 32-wide K panel over a 128-block grid costs
+more than the reuse saves, while the no-LDS version has each warp read its own contiguous row slices and
+lets L2 absorb the repetition.
+
+Best reachable IU8 in this shape: 59.1 TFLOP/s. The shipping i8_expert.cuh works out to about 107 TFLOP/s
+(3,553 ms of a 16,879 ms prefill for 63,503 tokens at ~6 GFLOP per token). **The rewrite cannot win**, and the
+whole segment is only 6.1 percent of the prefill anyway.
