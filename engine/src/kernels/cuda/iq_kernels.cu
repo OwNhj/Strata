@@ -7419,6 +7419,11 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
                      (long long) L.n_embd, (long long) L.n_ff);
         std::exit(1);
     }
+    {   // 2026-12-12 STRATA_IU8_EXPERT (default 0)
+        static const int want = [] { const char* v = std::getenv("STRATA_IU8_EXPERT"); return v ? std::atoi(v) : 0; }();
+        static int live = -1;
+        if (want != live) { cudaMemcpyToSymbol(g_iu8_expert, &want, sizeof(int)); live = want; }
+    }
     cudaStream_t s = (cudaStream_t) stream;
     // scratch: the H blocks (q8_1, one per 32 features and entry), then the tile table (cap_groups + 1 ints)
     block_q8_1* hq = (block_q8_1*) scratch;

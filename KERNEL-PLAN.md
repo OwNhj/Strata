@@ -1492,3 +1492,13 @@ changes, no per-format code at all.
 
 Next: replace the NR=false compute loop (the 8 dp4a per (row, entry, block)) with that MMA path behind
 STRATA_IU8_EXPERT, keeping the LDS staging and the epilogue untouched.
+
+## 2026-12-12: STRATA_IU8_EXPERT switch in place (default 0)
+
+native_expert_i8 now publishes g_iu8_expert from STRATA_IU8_EXPERT before it launches, and i8_expert.cuh
+declares the flag next to the staging constants. Builds clean with the switch off, so nothing changes yet.
+
+The compute phase it will select is one piece of code for every quant type, because store_w has already reduced
+Q5_K, Q6_K, Q8_0 and the rest to the same four things in shared memory: 32 int8 codes, m0/m1 per half,
+the float base and the float min. The IU8 loop reads those panels with 2-dword loads and replaces the 8 dp4a
+per (row, entry, block) with two 16-wide MMA steps, then applies the same (h0*m0 + h1*m1)*base*ax + min*sumA.

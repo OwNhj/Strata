@@ -40,6 +40,10 @@
 #endif
 #define I8_STR_(x) #x
 #define I8_PRAGMA_UNROLL(n) _Pragma(I8_STR_(unroll n))
+// STRATA_IU8_EXPERT: reserved for the IU8 compute phase. The decoded panels in shared memory are format
+// agnostic (codes + m0/m1 + base + min), so the phase that replaces the SIMT dot products is one piece of code
+// for every quant type. Set from native_expert_i8 on the host.
+__device__ int g_iu8_expert = 0;
 constexpr int I8_KS = 128;     // values of K per stage
 constexpr int I8_LD = 36;      // dwords per shared row of a stage: 32 + 4 (no bank conflicts for the 16-byte reads)
 constexpr int I8_RS = 20;      // dwords per row of the scale records: 4 x 4 + 4 (no bank conflicts for the 16-byte reads)
