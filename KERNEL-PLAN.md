@@ -1404,3 +1404,24 @@ against 85), and it is the first shape that both reuses well and stays resident.
 
 Next: 128x256 (36 KB, one block per CU) to see if the extra reuse outweighs the lost occupancy, and 16
 accumulators per warp for the 64x64 warp tile that shape needs.
+
+### round 7: the tile axis is settled - 128x128 with a 32-wide K chunk is the optimum of this design
+
+One run, M=8192 (compare inside the run only):
+
+| variant | block | K chunk | shared | blocks/CU | TFLOP/s |
+|---|---|---|---:|---:|---:|
+| **M** | **128 x 128** | **32** | 24 KB | 2 | **102.7** |
+| N | 128 x 256 | 32 | 36 KB | 1 | 96.4 |
+| J | 64 x 128 | 64 | 30 KB | 2 | 82.6 |
+| M with K chunk 16 | 128 x 128 | 16 | 16 KB | 4 | 56.3 |
+| instruction ceiling | - | - | - | - | ~400 |
+
+Both directions away from 128x128 lose, for opposite reasons: a bigger tile costs the second resident block
+(96.4), a smaller K chunk doubles the barriers (56.3). 102.7 TFLOP/s is 26 percent of the ceiling.
+
+What is left that has not been tried, and is the real remaining lever: the staging is synchronous. Every panel
+is copied into shared by the threads, then __syncthreads, then the MMAs run. On gfx12 the copy can be issued
+as __builtin_amdgcn_global_load_lds with s_barrier_signal/wait, so the staging of panel i+1 overlaps the
+compute of panel i instead of racing it. That is the same gap the CUDA path covers with cp.async, and it is
+exactly the mechanism this file lacks.
