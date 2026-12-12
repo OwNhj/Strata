@@ -101,19 +101,21 @@ __global__ void __launch_bounds__(32) iu8_panel_kernel(const uint32_t* __restric
     const int g = lane >> 4, l = lane & 15;
     const int e0 = blockIdx.x * 16, r0 = blockIdx.y * 16;
     const int k0 = blockIdx.z * 8;
-    int corr[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    int corr[8] = {0, 0, 0, 0, 0, 0, 0, 0};   // (no bias: pure signed x signed)
     i8v8 c = i8v8{0, 0, 0, 0, 0, 0, 0, 0};
 #pragma unroll
     for (int half = 0; half < 2; ++half) {
-        i8v2 av = *reinterpret_cast<const i8v2*>(A + (size_t) (e0 + l) * I8_LD + k0 + half * 4 + g * 2);
-        const i8v2 bv = *reinterpret_cast<const i8v2*>(W + (size_t) (r0 + l) * I8_LD + k0 + half * 4 + g * 2);
-        av = i8v2{(int) ((unsigned) av[0] ^ 0x80808080u), (int) ((unsigned) av[1] ^ 0x80808080u)};   // int8 x u8: bias the weight side by 0x80
+        const i8v2 av = *reinterpret_cast<const i8v2*>(A + (size_t) (e0 + l) * I8_LD + k0 + half * 4 + g * 2);
+        const i8v2 bv = *reinterpret_cast<const i8v2*>(W + (size_t) (r0 + l) * I8_LD + k0 + half * 4 + g * 2);   // int8 x u8: bias the weight side by 0x80
         c = wmma_i8(av, bv, c);
     }
     // take the bias back out: 128 * sum of the A codes over the whole 32 values, per entry
-#pragma unroll
-    for (int i = 0; i < 8; ++i) corr[i] = 128 * asum[(size_t) (r0 + l) * blocks_n + blockIdx.z];
+
     for (int i = 0; i < 8; ++i) out[((size_t) (r0 + l) * entries + (e0 + g * 8 + i)) * 4 + blockIdx.z] = c[i] - corr[i];
+    if (blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0 && threadIdx.x == 0) {
+        out[(size_t) rows * entries * 4 + 0] = c[0];        // raw MMA out for entry 0, weight row 0
+        out[(size_t) rows * entries * 4 + 1] = corr[0];
+    }
 }
 
 }  // namespace
@@ -185,7 +187,7 @@ int main() {
             for (int b = 0; b < blocks; ++b) {
                 int t = 0;
                 for (int d = 0; d < 8; ++d) {
-                    const uint32_t x = bigW[(size_t) e * I8_LD + b * 8 + d];
+                    const uint32_t x = bigA[(size_t) e * I8_LD + b * 8 + d];
                     for (int k = 0; k < 4; ++k) t += (int) (int8_t) ((x >> (8 * k)) & 0xFF);
                 }
                 hsum[(size_t) e * blocks + b] = t;
@@ -204,6 +206,9 @@ int main() {
                 if (shown < 4) { std::printf("  differ r=%zu e=%zu: simt %d iu8 %d%c", i / (entries * 4), (i / 4) % entries, hS[i], hI[i], 10); ++shown; }
                 ++bad;
             }
+        std::vector<int> hdbg(2);
+        CKJ(hipMemcpy(hdbg.data(), dI + (size_t) rows * entries * 4, 8, hipMemcpyDeviceToHost));
+        std::printf("  tile(0,0) raw=%d corr=%d ref=%d%c", hdbg[0], hdbg[1], hS[0], 10);
         std::printf("panel parity: %zu int32 compared, %d differ -> %s\n", hS.size(), bad, bad == 0 ? "IDENTICAL" : "MISMATCH");
         (void) hW; (void) hA;
     }

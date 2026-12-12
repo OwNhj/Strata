@@ -1574,3 +1574,22 @@ and the reference for one tile, and settle which side IU8 reads as unsigned and 
 
 Note for the engine work: the real kernel writes one output per (row, entry) per 32-value block, and the same
 race would appear there, so the sub-block has to be part of the addressing from the start.
+
+## 2026-12-12: THE PANEL MAPPING IS EXACT - 0 of 1024 differ
+
+  tile(0,0) raw=54844 corr=0 ref=54844
+  panel parity: 1024 int32 compared, 0 differ -> IDENTICAL
+
+Two things were wrong at once, and both were mine:
+1. a data race - all four blockIdx.z slices wrote the same out[(row)*entries+entry] slots, so the 768 matches I
+   saw earlier were whichever block landed last. With the sub-block in the address the comparison is meaningful;
+2. the bias story was wrong. gfx1201-s IU8 reads BOTH operands signed (the earlier probe with -10..10 values did
+   cover that). Adding the 0x80 bias and its 128*sum correction turned -43706 where the reference was +25798.
+   With the bias removed: raw == ref for every one of the 1024 values.
+
+So the mapping to the engine-s shared layout is settled and needs no correction term anywhere:
+  A fragment: lane l reads entry (e0+l), 2 dwords at (e0+l)*36 + k0 + half*4 + g*2
+  B fragment: lane l reads row (r0+l), the same offsets
+  D: out[(row, entry, sub-block)] = c[i], straight int32
+
+Both halves of the verification now pass: the scale core is EXACT and the panel mapping is IDENTICAL.
