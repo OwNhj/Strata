@@ -1134,3 +1134,18 @@ count either way. Either way, reducing LDS is not the lever, and the goal premis
 
 What still stands: the phase is 38.7 percent of the prefill at 63K and skipping it entirely gives +55.8 percent.
 What is falsified: that the LDS budget (and hence occupancy) explains it.
+
+## Round 28: the V dequant probe was measuring traffic, not arithmetic
+
+| arm | x3 | median | vs baseline |
+|---|---|---|---|
+| baseline | 3765.5 / 3757.8 / 3762.1 | 3762.1 | - |
+| V q4_0 dequant skipped (also drops the V loads) | 4124.9 / 4113.9 / 4107.2 | 4113.9 | +9.4 percent |
+| V dequant rewritten (half2 stores, no dead zero fill) | 3771.4 / 3769.2 / 3771.3 | 3771.3 | +0.24 percent |
+
+So the nine points are the V rows being read, not the int4 arithmetic that expands them: making the
+expansion half as expensive in stores changes nothing. Re-encoding V (int8 keeps 272 bytes a row against
+q4_0 144) would raise that traffic instead of lowering it.
+
+Falsified this round: LDS/occupancy (PA_TRIM), matrix work (PA_FAST), and the dequant arithmetic.
+Still true: the phase is 38.7 percent of the prefill and skipping it entirely is worth +55.8 percent.
