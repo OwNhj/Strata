@@ -1517,3 +1517,18 @@ Two facts learned the hard way this round:
    has a much bigger headroom than the 107 TFLOP/s estimate suggested.
 2. The fragment offset in a uint32-indexed panel is g*2 dwords, not g*8 - the byte offsets in the earlier core
    do not transfer.
+
+## 2026-12-12: dp4a is a real instruction on gfx12 - no emulation, and that fixes the headroom estimate
+
+strata/hip_compat/intrinsics.hpp:21-25:
+  #if (defined(__gfx1200__) || defined(__gfx1201__)) && __has_builtin(__builtin_amdgcn_sudot4)
+      return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
+
+So the SIMT expert inner loop runs v_dot4_i32_iu8, one instruction per 4 int8 products. 32 values of K cost 8
+instructions per (row, entry, block). The IU8 matrix core does the same 32 values for a whole 16x16 tile in 2
+instructions (one per half), which is why the ceiling measurement put it near 400 TFLOP/s against the ~107 the
+dot4 path reaches.
+
+Consequence for the plan: the headroom on the expert GEMM is about 3.7x, and the whole segment is 6.1 percent of
+the prefill, so a perfect IU8 path is worth at most ~4.6 percent of PP. That is the prize the remaining work is
+chasing, and it is worth finishing rather than re-measuring.
