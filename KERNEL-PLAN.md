@@ -1149,3 +1149,13 @@ q4_0 144) would raise that traffic instead of lowering it.
 
 Falsified this round: LDS/occupancy (PA_TRIM), matrix work (PA_FAST), and the dequant arithmetic.
 Still true: the phase is 38.7 percent of the prefill and skipping it entirely is worth +55.8 percent.
+
+## Round 29: softmax probe attempt broke the build; reverted
+
+Tried to gate the exp2f at qsa_prompt_attn.cu:2958 behind a device flag. The first-occurrence rewrite hit
+the wrong site (there are several identical lines in other kernels) and the translation unit failed with 6
+errors. Reverted with git checkout, rebuilt clean (0 errors), service healthy.
+
+No new measurement this round. What the goal needs next is a decision, not another probe: the three
+falsified hypotheses (LDS occupancy, matrix work, dequant arithmetic) all point the same way - the phase
+is memory-latency bound and its traffic is already minimal for the chosen KV format.
