@@ -726,7 +726,6 @@ i8_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restr
         for (int t = 0; t < U8P; ++t)
 #pragma unroll
             for (int i2 = 0; i2 < 8; ++i2) u8acc[t][i2] = 0.0f;
-        if (blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0) printf("[iu8] active BM=%d tiles=%d%c", (int) SM::BM, U8T, 10);
     }
 #endif
     for (int st = 0; st < ns; ++st) {
@@ -742,6 +741,10 @@ i8_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restr
             const int lane = threadIdx.x & 31, gg = lane >> 4, ll = lane & 15, warpn = threadIdx.x >> 5;
             constexpr int nE = SM::BM / 16;
             for (int blk = 0; blk < 4; ++blk) {
+                // RDNA4: the warp-s tiles walk entries first, so with nE | 8 both tiles sit on the same entry
+                // group and the A fragment is loaded once and reused for the second tile-s MMAs.
+                int last_e0 = -1;
+                i8v2 ca0, ca1;
 #pragma unroll
                 for (int t = 0; t < U8P; ++t) {
                     const int ti = warpn + 8 * t;
@@ -749,8 +752,13 @@ i8_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restr
                     const int e0 = (ti % nE) * 16, r0 = (ti / nE) * 16;
                     const uint32_t* pa = Ab + (size_t) (e0 + ll) * I8_LD + blk * 8 + gg * 2;
                     const uint32_t* pb = W + (size_t) (r0 + ll) * I8_LD + blk * 8 + gg * 2;
-                    const i8v8 c0 = i8_wmma_iu8(*(const i8v2*) pa, *(const i8v2*) pb, i8v8{0,0,0,0,0,0,0,0});
-                    const i8v8 c1 = i8_wmma_iu8(*(const i8v2*) (pa + 4), *(const i8v2*) (pb + 4), i8v8{0,0,0,0,0,0,0,0});
+                    if (e0 != last_e0) {
+                        ca0 = *(const i8v2*) pa;
+                        ca1 = *(const i8v2*) (pa + 4);
+                        last_e0 = e0;
+                    }
+                    const i8v8 c0 = i8_wmma_iu8(ca0, *(const i8v2*) pb, i8v8{0,0,0,0,0,0,0,0});
+                    const i8v8 c1 = i8_wmma_iu8(ca1, *(const i8v2*) (pb + 4), i8v8{0,0,0,0,0,0,0,0});
                     const uint4 rcw = *(const uint4*) (Rb + (r0 + ll) * I8_RS + blk * 4);
                     const float base = __uint_as_float(rcw.z), mn = __uint_as_float(rcw.w);
 #pragma unroll

@@ -1882,3 +1882,24 @@ Status of the four acceptance items:
   2 IU8 vs native_expert_i8  done  (native_i8_parity: all ok with the flag on and off)
   3 switch, default off      done  (STRATA_IU8_EXPERT, compiles, reverts cleanly)
   4 engine measurement       not reachable here; kernel-level measurement is 3105 ms -> 3991.8 ms (1.29x slower)
+
+## 2026-12-12 CORRECTION: the -29 percent was my own printf; IU8 is 6.3 percent FASTER
+
+The timing I reported two rounds ago was taken with a device printf left inside the branch:
+    if (blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0) printf("[iu8] active BM=%d ...");
+That fires on every launch. Removing it:
+
+    STRATA_IU8_EXPERT=0 (dot4) : 3086.7 ms
+    STRATA_IU8_EXPERT=1 (IU8)  : 2892.5 ms      -> 6.3 percent faster, not 29 percent slower
+
+Both runs pass the full parity suite. The eWMMA is worse than dot4e conclusion was an artifact of my own debug code,
+and it should not have been reported before checking for exactly that.
+
+RDNA4 adaptation attempt 1: with nE | 8 the warp-s two tiles sit on the same entry group, so the A fragment is
+loaded once and reused for both tiles- MMAs. Measured: 2892.8 ms - no change. The compiler was already reusing it,
+so the fragment load was never the bottleneck.
+
+Where the remaining time goes: the inner loop is now only a few instructions per 32 values of K, while the panel
+staging (load_w / load_a / store_w / store_a) is identical in both paths. A 6.3 percent total gain from replacing
+the whole inner loop means the kernel is dominated by staging, not by the dot product. Further gains need the
+staging side (or a larger tile so staging is amortised over more MMAs), not another MMA micro-optimisation.
