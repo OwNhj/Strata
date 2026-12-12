@@ -1770,3 +1770,18 @@ Remaining failures by message:
   2           relative RMS, both inside the 5e-3 tolerance but failing another sub-check.
 
 Branch kept at /tmp/i8_expert_iu8_wip4.cuh. Engine reverted; service healthy.
+
+## 2026-12-12: determinism is fixed; one real error left (carved, BM = 48)
+
+Moved the nv guard into the fold, over the tile-local slot (gg * 8 + i2) rather than the global entry index -
+the first attempt compared a global index against a tile-local count, which skipped valid entries.
+
+  the bits changed between runs : 0        (was about 2300)
+  relative-RMS failures         : 860, and they split cleanly:
+      97   carved tm 3   (BM = 48, group smaller than the tile)   RMS 7.86e-01  <- the only real error
+     666   tm 8         (the N8 comparison: with the flag on, the non-N8 side runs the MMA,
+                         so the two sides differ by summation order - same cause as the N8 lines)
+    2151   the 8-entry slice bit-identity lines, same cause
+
+So the arithmetic is right for the ordinary shapes, the output is deterministic, and one shape (carved at BM = 48)
+is still wrong. Branch at /tmp/i8_expert_iu8_wip5.cuh.
