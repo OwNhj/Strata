@@ -1057,3 +1057,16 @@ removing any one stage frees about 9 points - the stages are serialised by occup
 The largest single item is the Q staging (16.9 KB), and 11 of its 16 rows are zero padding for G=5.
 If the M=16 tile can be fed from 5 real rows (or if two chunks could share one q staging), that is the
 cheapest 10 KB of LDS on the table. Next round: check whether the QK tile loop can use a narrower M.
+
+## Round 24: expert GEMM probe reads +0.6 percent, and it is unverified
+
+Probe: native_expert_i8_prompt returns true early under STRATA_MOE_SKIP (iq_kernels.cu:7319).
+Two independent processes: 3792.3 / 3776.8 tok/s (median 3784.6) against the 3762.1 baseline, +0.6 percent.
+
+That is suspiciously small for a phase the 188K profile put at 17 percent, so the probe may not have caught
+the path this build actually runs (there are several expert entry points: native_expert_i8_prompt,
+the i8 group path, moe_fused_iq). The verification run that would have shown the phase timing was killed
+by the stop script matching its own command line, so this number stands unverified.
+
+Recorded as: expert GEMM ceiling NOT established. Attention remains the only phase with a measured, large
+ceiling (+55.8 percent, with QK 9.5 / P.V 9.0 / K gather 9.3 and the rest spread thin).
