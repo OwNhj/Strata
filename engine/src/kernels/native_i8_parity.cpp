@@ -286,7 +286,20 @@ void check_carved(const Setup& S, int64_t H, int64_t FF, cudaStream_t s, std::mt
     const double rel = r2 > 0 ? std::sqrt(e2 / r2) : 0;
     worst = std::max(worst, rel);
     if (!fail && r2 == 0) { std::printf("  carved tm %d: nothing was written  FAIL\n", tm); fail = true; }
-    if (!fail && rel > 5e-3) { std::printf("  carved tm %d: relative RMS against grouped %.3e > 5e-3  FAIL\n", tm, rel); fail = true; }
+    if (!fail && rel > 5e-3) {
+        std::printf("  carved tm %d: rel RMS %.3e FAIL%c", tm, rel, 10);
+        int shown = 0;
+        for (int r = 0; r < rows_local && shown < 6; ++r)
+            for (int64_t col = 0; col < H && shown < 6; ++col) {
+                const size_t i = (size_t) r * (size_t) H + (size_t) col;
+                if (got[0][i] != ref_h[i]) {
+                    std::printf("    r %d c %lld: i8 %.6f ref %.6f%c", r, (long long) col, (double) got[0][i], (double) ref_h[i], 10);
+                    ++shown;
+                }
+            }
+        std::printf("    rows_local %d cap %d%c", rows_local, S.cap, 10);
+        fail = true;
+    }
     bad += fail;
     cudaFree(scr_i8); cudaFree(scr_ref); cudaFree(out_i8); cudaFree(out_ref); cudaFree(d_ident); cudaFree(d_tok);
 }

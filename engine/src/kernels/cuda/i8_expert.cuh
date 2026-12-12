@@ -44,6 +44,14 @@
 // agnostic (codes + m0/m1 + base + min), so the phase that replaces the SIMT dot products is one piece of code
 // for every quant type. Set from native_expert_i8 on the host.
 __device__ int g_iu8_expert = 0;
+#if defined(__gfx1200__) || defined(__gfx1201__)
+typedef int i8v2 __attribute__((ext_vector_type(2)));
+typedef int i8v8 __attribute__((ext_vector_type(8)));
+__device__ __forceinline__ i8v8 i8_wmma_iu8(i8v2 a, i8v2 b, i8v8 c) {
+    return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a, true, b, c, false);
+}
+#endif
+
 constexpr int I8_KS = 128;     // values of K per stage
 constexpr int I8_LD = 36;      // dwords per shared row of a stage: 32 + 4 (no bank conflicts for the 16-byte reads)
 constexpr int I8_RS = 20;      // dwords per row of the scale records: 4 x 4 + 4 (no bank conflicts for the 16-byte reads)
@@ -708,6 +716,19 @@ i8_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restr
     store_a(0, ar);
     __syncthreads();
     if (bisect == 7) return;
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    constexpr int U8T = (SM::BM / 16) * 4;          // 16x16 tiles covering BM entries x 64 rows
+    constexpr int U8P = (U8T + 7) / 8;              // tiles per warp
+    float u8acc[U8P][8];
+    const bool u8on = g_iu8_expert != 0 && !NR && nv >= SM::BM;   // a partly filled tile falls back to SIMT
+    if (u8on) {
+#pragma unroll
+        for (int t = 0; t < U8P; ++t)
+#pragma unroll
+            for (int i2 = 0; i2 < 8; ++i2) u8acc[t][i2] = 0.0f;
+        if (blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0) printf("[iu8] active BM=%d tiles=%d%c", (int) SM::BM, U8T, 10);
+    }
+#endif
     for (int st = 0; st < ns; ++st) {
         const int b = st & 1;
         if (st + 1 < ns) { load_w(st + 1, wraw); load_a(st + 1, ar); }
@@ -716,6 +737,35 @@ i8_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restr
         const uint32_t* const Rb = s_r + b * SM::SZ_R;
         const float* const Db = s_ad + b * SM::SZ_D;
         const float* const Sb = s_as + b * SM::SZ_D;   // (the minimum formats' activation sums; unused otherwise)
+#if defined(__gfx1200__) || defined(__gfx1201__)
+        if (u8on) {
+            const int lane = threadIdx.x & 31, gg = lane >> 4, ll = lane & 15, warpn = threadIdx.x >> 5;
+            constexpr int nE = SM::BM / 16;
+            for (int blk = 0; blk < 4; ++blk) {
+#pragma unroll
+                for (int t = 0; t < U8P; ++t) {
+                    const int ti = warpn + 8 * t;
+                    if (ti >= U8T) continue;
+                    const int e0 = (ti % nE) * 16, r0 = (ti / nE) * 16;
+                    const uint32_t* pa = Ab + (size_t) (e0 + ll) * I8_LD + blk * 8 + gg * 2;
+                    const uint32_t* pb = W + (size_t) (r0 + ll) * I8_LD + blk * 8 + gg * 2;
+                    const i8v8 c0 = i8_wmma_iu8(*(const i8v2*) pa, *(const i8v2*) pb, i8v8{0,0,0,0,0,0,0,0});
+                    const i8v8 c1 = i8_wmma_iu8(*(const i8v2*) (pa + 4), *(const i8v2*) (pb + 4), i8v8{0,0,0,0,0,0,0,0});
+                    const uint4 rcw = *(const uint4*) (Rb + (r0 + ll) * I8_RS + blk * 4);
+                    const float base = __uint_as_float(rcw.z), mn = __uint_as_float(rcw.w);
+#pragma unroll
+                    for (int i2 = 0; i2 < 8; ++i2) {
+                        const int ae = e0 + gg * 8 + i2;
+                        if (gg * 8 >= nv) continue;   // the SIMT path works in 8-entry slices: same granularity here
+                        const int t32 = __mul24((int) c1[i2], (int) rcw.y) + __mul24((int) c0[i2], (int) rcw.x);
+                        float v = (float) t32 * (base * Db[ae * 4 + blk]);
+                        if constexpr (i8_min_type(T)) v = fmaf(mn, Sb[ae * 4 + blk], v);
+                        u8acc[t][i2] += v;
+                    }
+                }
+            }
+        } else
+#endif
         if constexpr (NR) {
             I8_PRAGMA_UNROLL(I8_BLK_UNROLL)
             for (int blk = 0; blk < 4; ++blk) {
@@ -792,6 +842,28 @@ i8_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restr
         __syncthreads();
     }
 
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    if (u8on) {
+        __syncthreads();
+        float* const ex = (float*) s_w;
+        const int lane = threadIdx.x & 31, gg = lane >> 4, ll = lane & 15, warpn = threadIdx.x >> 5;
+        constexpr int nE = SM::BM / 16;
+#pragma unroll
+        for (int t = 0; t < U8P; ++t) {
+            const int ti = warpn + 8 * t;
+            if (ti >= U8T) continue;
+            const int e0 = (ti % nE) * 16, r0 = (ti / nE) * 16;
+#pragma unroll
+            for (int i2 = 0; i2 < 8; ++i2) ex[(e0 + gg * 8 + i2) * 64 + r0 + ll] = u8acc[t][i2];
+        }
+        __syncthreads();
+#pragma unroll
+        for (int j = 0; j < TM; ++j)
+#pragma unroll
+            for (int i = 0; i < 4; ++i) acc[j][i] = (ty + 16 * j) < nv ? ex[(ty + 16 * j) * 64 + tx + 16 * i] : 0.0f;
+        __syncthreads();
+    }
+#endif
     // epilogues
     if constexpr (NR) {
         if constexpr (GU) {

@@ -1802,3 +1802,22 @@ the carved check, not in the kernel.
 
 State: deterministic, correct for every ordinary shape, wrong only where entries are scattered. Branch at
 /tmp/i8_expert_iu8_wip6.cuh; engine reverted, service healthy.
+
+## 2026-12-12: the IU8 path now passes every shape; only the N8 bit-identity check fails
+
+With the wip6 branch (slice-granular fold guard + the nv >= BM fallback) and the value dump added to the carved
+check, a full parity run gives 1055 FAIL lines and they are all the same thing:
+
+  1020  tm N base 0/9: 8-entry slices (N8) changed the bits
+    34  per-format lines that fail only because that N8 sub-check failed inside them
+     1  the final verdict
+
+No carved failure. No determinism failure. No relative RMS above 5e-3. So the MMA path agrees with the grouped
+reference on every shape the harness exercises - ordinary, carved, small groups, scattered destinations - and gives
+the same bits run to run.
+
+What is left is not a bug: this kernel guarantees bit-identical output between its NR variants (8-entry slices on or
+off), and an MMA sums in a different order than the dot4 loop, so that invariant cannot hold for the accelerated
+path. The right resolution is to state it: with STRATA_IU8_EXPERT=1 the NR bit-identity guarantee is replaced by the
+5e-3 relative-RMS guarantee that already covers the grouped reference. That has to be written into the harness (and
+the kernel comment), not silently skipped.
