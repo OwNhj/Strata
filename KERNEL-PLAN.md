@@ -1019,3 +1019,22 @@ Plan for the real change: double buffer the gather in the HIP kernel - prefetch 
 iteration. gfx12 also has __builtin_amdgcn_global_load_lds for a direct global-to-LDS path if the
 register route does not fit. Expected ceiling from the probes: up to ~9 points (the gather) plus whatever
 the overlap hides of the neighbouring stages.
+
+## Round 22: the overlap is blocked by the K/V shared-memory union, not by code
+
+qsa_prompt_attn.cu:2321 struct Smem70
+  union { KElem k[CH][KROW]; VElem v[CH][VROW]; };   // #5523: K is consumed by scores before V is written
+  -> <= 47 KiB, 2 blocks/SM
+
+K and V share one region on purpose: the V gather happens after the scores because there is nowhere else to put it.
+That is why every chunk is strictly serial and why the four probes each measured about 9 points.
+Doubling the union to double buffer would push the block past the 52 KiB LDS budget, which is the same wall
+the scorer hit (LDS 52 KB and the accumulators cap the waves).
+
+Two ways out, both real experiments:
+1. CH=32 with a doubled union: same total LDS, twice the chunks, so the softmax/reset overhead doubles
+   while the gather overlaps. Net effect unknown - that is exactly what the protocol can now decide.
+2. Keep V out of shared: each warp consumes only its own 64-dim V slice, so V could live in registers or be
+   loaded straight into the P.V operand registers, freeing the union for a K double buffer.
+
+Neither is a local edit; both need a design pass before touching the kernel.
