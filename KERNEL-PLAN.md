@@ -1442,7 +1442,7 @@ which is exactly what a grouped GEMM has to schedule for. Best observed overall:
 64-wide chunk, earlier run), current run best 111.4. Call it 100-120 TFLOP/s, 25-30 percent of the ceiling.
 
 The async staging idea does not survive contact with the ISA:  takes a size
-of 1, 2 or 4 bytes only (clang: invalid size value, size must be 1, 2, or 4). Staging a 16-byte piece would
+of 1, 2 or 4 bytes only (clang refuses sizes other than 1, 2 and 4). Staging a 16-byte piece would
 take four instructions instead of one int4 load plus one int4 store, so it cannot beat the synchronous copy.
 There is no cp.async equivalent on this target for bulk staging.
 
