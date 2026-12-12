@@ -1532,3 +1532,17 @@ dot4 path reaches.
 Consequence for the plan: the headroom on the expert GEMM is about 3.7x, and the whole segment is 6.1 percent of
 the prefill, so a perfect IU8 path is worth at most ~4.6 percent of PP. That is the prize the remaining work is
 chasing, and it is worth finishing rather than re-measuring.
+
+## 2026-12-12: panel parity is 75 percent - the last 25 is the missing second half-step
+
+The verified probe layout (tools/iu8_wmma_probe.cu) is A[l][g*8+i], B[g*8+i][l], D[g*8+i][l] with l = lane&15,
+g = lane>>4. Applied to the engine panel (row = 36 dwords):
+  A fragment: lane l reads entry (e0+l), 8 codes = 2 dwords at (e0+l)*36 + k0 + g*2
+  B fragment: lane l reads row (r0+l), same offsets
+  D: out[(r0+l)*entries + (e0+g*8+i)]
+
+With that the panel parity went from 0/1024 to 768/1024 matching. The 256 that still differ are exactly one
+quarter: one MMA covers 16 values (4 dwords), and a sub-block is 32 values, so the loop needs two half-steps
+(half*4 added to the dword offset) before the two are equal. My patch for that did not apply (anchor mismatch)
+
+so the file still has the single-step version.
