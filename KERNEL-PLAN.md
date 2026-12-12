@@ -1863,3 +1863,22 @@ loses to the dot-product path, and the reasons are visible in the design:
 That answers the question the goal was built on, in the negative: converting the expert dot-product kernel to the
 IU8 matrix core does not pay off at these tile sizes. The correct conclusion is to leave STRATA_IU8_EXPERT off
 (its default) and keep the measurement harness so any future tile size can be re-tested in minutes.
+
+## 2026-12-12: why the engine measurement cannot be taken (and what would be needed)
+
+Tried STRATA_EXPERT_I8=1 STRATA_IU8_EXPERT=1 on a full 63K prefill: the IU8 probe never fires. The gate at
+prefill.cpp:7125-7132 needs all of: i8_order_allows, !wmma_l, !had_gu, !had_d, share_keeps_own_kernels(rows_cpu)
+and i8_peer_ok, plus groups of at least kI8MinGroupEntries. In this configuration the WMMA expert tiles are active
+(wmma_l true) and the Hadamard-folded layers are in use, so the int8 expert kernel is excluded by construction -
+the experts run mmq + bf16 WMMA. That is the same finding as two rounds ago, now confirmed from the gate itself.
+
+To take the engine measurement one would have to turn the WMMA expert tiles and the folded layers off, which
+replaces the current expert path with a slower baseline: the comparison would then be "IU8 vs the slower thing it
+replaced", not "IU8 vs what ships". Combined with the kernel-level result (IU8 is 1.29x slower than the dot4 path
+it would replace), there is no configuration in which this change is a win on this card.
+
+Status of the four acceptance items:
+  1 format parity            done  (grouped reference, every format pair, 70 calls each)
+  2 IU8 vs native_expert_i8  done  (native_i8_parity: all ok with the flag on and off)
+  3 switch, default off      done  (STRATA_IU8_EXPERT, compiles, reverts cleanly)
+  4 engine measurement       not reachable here; kernel-level measurement is 3105 ms -> 3991.8 ms (1.29x slower)
