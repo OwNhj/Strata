@@ -3027,11 +3027,65 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
             wf8 tmp[4];
 #pragma unroll
             for (int j = 0; j < 4; ++j) tmp[j] = wf8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#if STRATA_PA_WMMA && !STRATA_PA_GFX11
+            pa_i8v8 ti[4], tl[4];
+            float psc = 1.0f;
+            if (g_pa_i8) {
+                float pm = 1e-20f;
 #pragma unroll
+                for (int ks0 = 0; ks0 < 2; ++ks0)
+#pragma unroll
+                    for (int i = 0; i < PA_KL; ++i) {
+                        const int cb0 = ks0 * 16 + PA_KOFF(half);
+                        pm = fmaxf(pm, (!TR || col < G ? S.p[col][cb0 + i] : 0.0f) * (S.vs[warp][cb0 + i] * vup));
+                    }
+                psc = pm > 0.0f ? 127.0f / pm : 1.0f;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    ti[j] = pa_i8v8{0, 0, 0, 0, 0, 0, 0, 0};
+                    tl[j] = ti[j];
+                }
+            }
+#endif
             for (int ks = 0; ks < 2; ++ks) {
                 const int cb = ks * 16 + PA_KOFF(half);   // this lane's PA_KL cells
                 wh8 ah, al;
+#if STRATA_PA_WMMA && !STRATA_PA_GFX11
+                if (g_pa_i8) {   // IU8: p as an int8 pair, V as the int8 codes it is - no conversion in the loop
+                    int ph0 = 0, ph1 = 0, pl0 = 0, pl1 = 0;
 #pragma unroll
+                    for (int i = 0; i < PA_KL; ++i) {
+                        const float pv = (!TR || col < G ? S.p[col][cb + i] : 0.0f) * (S.vs[warp][cb + i] * vup) * psc;
+                        const int c = (int) rintf(fminf(fmaxf(pv, -127.0f), 127.0f));
+                        const int c2 = (int) rintf((pv - (float) c) * 128.0f);
+                        const int sh = 8 * (i & 3);
+                        if (i < 4) {
+                            ph0 |= (int) ((uint32_t) (uint8_t) (int8_t) c) << sh;
+                            pl0 |= (int) ((uint32_t) (uint8_t) (int8_t) c2) << sh;
+                        } else {
+                            ph1 |= (int) ((uint32_t) (uint8_t) (int8_t) c) << sh;
+                            pl1 |= (int) ((uint32_t) (uint8_t) (int8_t) c2) << sh;
+                        }
+                    }
+                    const pa_i8v2 pah = pa_i8v2{ph0, ph1};
+                    const pa_i8v2 pal = pa_i8v2{pl0, pl1};
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const int d = j * 16 + col;
+                        int b0 = 0, b1 = 0;
+#pragma unroll
+                        for (int i = 0; i < PA_KL; ++i) {
+                            const int c = (int) (int8_t) S.v[warp][cb + i][d];
+                            if (i < 4) b0 |= (int) ((uint32_t) (uint8_t) c) << (8 * i);
+                            else       b1 |= (int) ((uint32_t) (uint8_t) c) << (8 * (i - 4));
+                        }
+                        const pa_i8v2 pb = pa_i8v2{b0, b1};
+                        ti[j] = wmma_i8(pah, pb, ti[j]);
+                        tl[j] = wmma_i8(pal, pb, tl[j]);
+                    }
+                } else
+#endif
+                {
                 for (int i = 0; i < PA_KL; ++i) {
                     const float pv = (!TR || col < G ? S.p[col][cb + i] : 0.0f) * (S.vs[warp][cb + i] * vup);
                     const _Float16 hi = (_Float16) pv;
@@ -3047,7 +3101,18 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
                     tmp[j] = wmma_f16(ah, b, tmp[j]);
                     if constexpr (SPLIT) tmp[j] = wmma_f16(al, b, tmp[j]);
                 }
+                }
             }
+#if STRATA_PA_WMMA && !STRATA_PA_GFX11
+            if (g_pa_i8) {
+                const float pd = psc > 0.0f ? 1.0f / psc : 1.0f;
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+#pragma unroll
+                    for (int i = 0; i < 8; ++i)
+                        tmp[j][i] = ((float) ti[j][i] + (float) tl[j][i] * (1.0f / 128.0f)) * pd;
+            }
+#endif
             float a[8];
 #pragma unroll
             for (int i = 0; i < 8; ++i) a[i] = S.alpha[PA_ROW(i, half)];

@@ -1202,3 +1202,21 @@ Plus 0.27 percent: neutral, like PA_FAST and everything else on this kernel.
 
 Caveat: the box is running about 9 percent faster than when the 3762.1 baseline was taken, so only paired
 readings minutes apart are comparable from here on.
+
+## 2026-12-12: I8 WMMA now covers both halves of the attention kernel
+
+P.V converted the same way as QK: p is quantized per wave to an int8 pair (psc = 127 / wave max, c plus c2/128),
+V goes in as the int8 codes it is (8 per lane gathered by hand - S.v[warp][cb+i][d] strides by VROW, so it cannot
+be reinterpreted the way cd.kx can), and the int32 accumulator is divided by psc before the existing vdown epilogue.
+
+Paired A/B, same binary, 3 independent processes each:
+| arm | median tok/s |
+|---|---|
+| control, I8 off | 4115.8 |
+| QK only | 4126.9 |
+| QK + P.V | 4128.5 |
+
+So the whole attention kernel now runs on the IU8 matrix core when STRATA_PA_I8=1, and it is worth +0.31 percent.
+Neutral, as everything else on this kernel - the loop conversions were never the wall.
+
+Not converted: prompt_attn_wmma_halo_kv_kernel and the v70/v3 variants (not on this dispatch path).
