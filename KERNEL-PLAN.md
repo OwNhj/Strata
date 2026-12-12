@@ -983,3 +983,21 @@ Next: probe the gather/staging separately (e.g. load zeros instead of the pool r
 37 points between memory movement and the softmax arithmetic.
 
 Reverted the probes, rebuilt clean, service restored.
+
+## Round 20: the attention phase is diffuse - four sub-parts at about 9 points each
+
+| probe | x2 (tok/s) | median | vs baseline |
+|---|---|---|---|
+| baseline | 3765.5 / 3757.8 / 3762.1 | 3762.1 | - |
+| QK MMA skipped | 4124.7 / 4113.0 | 4118.9 | +9.5 |
+| P.V MMA skipped | 4099.7 / 4098.4 | 4099.1 | +9.0 |
+| K gather loads skipped | 4114.1 / 4108.0 | 4111.1 | +9.3 |
+| whole phase skipped | 5859.9 / 6361.4 / 5833.2 | 5859.9 | +55.8 |
+
+Four independent things each cost about the same 9 points, and together they explain only 28 of the
+55.8. The rest is spread over the V gather, the shared-memory staging, the softmax and the reductions.
+
+That shape matters: there is no single hot 30 percent to attack. The phase is latency and occupancy bound,
+which is consistent with everything measured before (LDS 52 KB and the accumulators cap the waves).
+
+Reverted the probe, rebuilt clean, service restored.
