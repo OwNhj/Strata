@@ -1285,3 +1285,25 @@ lets L2 absorb the repetition.
 Best reachable IU8 in this shape: 59.1 TFLOP/s. The shipping i8_expert.cuh works out to about 107 TFLOP/s
 (3,553 ms of a 16,879 ms prefill for 63,503 tokens at ~6 GFLOP per token). **The rewrite cannot win**, and the
 whole segment is only 6.1 percent of the prefill anyway.
+
+## 2026-12-12: the instruction ceiling is 373 TFLOP/s - my GEMM is at 16 percent of it
+
+tools/i8_wmma_bench.cu now also times a pure-register MMA loop (8 independent accumulators, 1024 blocks x
+256 threads, no loads inside the loop):
+
+| what | TFLOP/s |
+|---|---:|
+| pure IU8 MMA from registers | **373.5** (45.6 G MMA/s) |
+| best GEMM so far (pipelined / regblock) | 60.3 |
+| LDS-staged attempts | 30-33 |
+
+So the instruction can go 373 TFLOP/s and the GEMM reaches 16 percent of that. There is no hardware wall -
+the loss is all in feeding it: 32-thread blocks cannot fill the machine, and the fragment loads sit on the
+critical path.
+
+That reframes the expert question: the shipping kernel is around 107 TFLOP/s, which is 29 percent of the
+instruction ceiling, and 373 is 3.5x above it. A GEMM that reaches 60 percent of the ceiling (about 220)
+would beat the shipping kernel by 2x.
+
+Next: 256-thread blocks, double-buffered shared panels with a 64-wide K chunk (32 syncs per pass instead of
+128), and a warp tile that keeps 8 accumulators fed from those panels.
