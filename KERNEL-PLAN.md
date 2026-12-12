@@ -1255,3 +1255,16 @@ pipelining and 64-thread blocks; it is a speed-of-light probe, not a contender.
 The consequence for this goal: a rewrite only pays if it beats i8_expert.cuh, not a naive dot product. That
 means a staged, pipelined grouped GEMM has to land above ~107 TFLOP/s, and the ceiling for the whole segment
 is 6.1 percent. Effort is high, the prize is at most ~3 percent.
+
+### pipelined IU8 (one warp per 16x64 tile, four accumulators, prefetch one k step)
+
+| path | M=1024 ms | GFLOP/s |
+|---|---:|---:|
+| SIMT naive | 1.623 | 1,323 |
+| IU8, one tile per warp, no pipelining | 0.124 | 17,358 |
+| **IU8, four tiles per warp + prefetch** | **0.036** | **59,852** |
+
+45x over naive SIMT. Still short of the ~107 TFLOP/s the shipping kernel reaches, but this version has no
+shared-memory staging at all: each warp re-reads its B rows from global for every M block (64 of them).
+Staging B once per block and reusing it across M is the next step, and it is the one that decides whether
+IU8 can clear the shipping kernel rather than merely match it.
