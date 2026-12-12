@@ -1561,3 +1561,16 @@ relative to the operand that is read unsigned. The fix is the standard bias tric
 subtract the 128-weighted sum of the other in the epilogue - which costs one more correction term per tile.
 
 That is the next thing to implement, and it is the last unknown in the mapping.
+
+## 2026-12-12: the harness had a data race; fixing it turned 768 of 1024 matches into 0
+
+All four blockIdx.z slices were writing the same out[(row)*entries+entry] slots, so the earlier 768 matches were
+whichever block happened to land last. Indexing the output by (row, entry, sub-block) removes the race and every
+value now differs, which is the honest starting point.
+
+Shape of the remaining error: the IU8 value is consistently ~128*sum lower than the dot4 reference, i.e. the bias
+correction is being applied with the wrong operand or the wrong sum. Next: print c (raw int32 from the MMA), corr
+and the reference for one tile, and settle which side IU8 reads as unsigned and how large its bias sum has to be.
+
+Note for the engine work: the real kernel writes one output per (row, entry) per 32-value block, and the same
+race would appear there, so the sub-block has to be part of the addressing from the start.
