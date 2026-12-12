@@ -1903,3 +1903,20 @@ Where the remaining time goes: the inner loop is now only a few instructions per
 staging (load_w / load_a / store_w / store_a) is identical in both paths. A 6.3 percent total gain from replacing
 the whole inner loop means the kernel is dominated by staging, not by the dot product. Further gains need the
 staging side (or a larger tile so staging is amortised over more MMAs), not another MMA micro-optimisation.
+
+## 2026-12-12: RDNA4 adaptation, cumulative +7.0 percent
+
+    dot4  : 3087.6 ms
+    IU8   : 2872.0 ms     -> 7.0 percent faster, parity all ok both ways
+
+What moved the number, in order:
+  1. removing my own debug printf (that alone was the whole 29 percent error)
+  2. caching the per-entry scales (Db, Sb) alongside the A fragment when the warp-s second tile sits on the same
+     entry group: 2892.5 -> 2872.0 ms
+  3. A-fragment reuse: measured neutral, the compiler already did it
+
+What is left and why it is not a micro-optimisation any more: staging (load_w / load_a / store_w / store_a) is
+identical in both paths and is now the larger half of the kernel. Amortising it needs a bigger tile, and the
+bigger tiles do not fit: BM = 96 would take the shared-memory total to about 62 KB plus the grid tables, past the
+per-block limit, and TM = 8 is already the i8b kernel. The real lever is a two-level scheme (stage once, run
+several output tiles from it), which is a redesign of this kernel rather than a tweak.
