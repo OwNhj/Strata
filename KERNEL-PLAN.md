@@ -1622,3 +1622,23 @@ using the moment the K loop ends - exactly what the gate/up epilogue already doe
 So the integration needs no extra shared memory and no change to the 48 KB static_assert. The three pieces are
 now all sized and measured: the int32 tile (verified exact), the per-block float fold, and the exchange through
 the freed weight buffers.
+
+## 2026-12-12: the in-engine IU8 branch was written, built, and never ran
+
+Wrote the three pieces into i8_kernel behind g_iu8_expert: per-warp 16x16 tiles (two per warp at BM=64), two
+MMAs per 32-value block with the base*m*d_x fold, and the exchange through the freed weight staging back into
+acc[j][i]. Built clean.
+
+Paired runs, same session, 63,483-token prompt:
+  IU8 on : 3723.7 and 3580.3 tok/s
+  IU8 off: 3415.7 and 3482.9 tok/s
+  that is +5.9 percent on the averages, but the trial-to-trial spread is 4 percent and the box drifts 9 percent
+  over hours, so it proves nothing on its own.
+
+Then the activity probe: a printf inside the branch never appeared in the process stdout across a full 63K run.
+So u8on was false the whole time - g_iu8_expert && !NR && SM::BM == 64 did not hold for this model, and the 5.9
+percent was drift, exactly the kind of conclusion the measurement protocol exists to prevent.
+
+The engine is back at the committed state (the branch is not in it), service restored and healthy. Before the
+branch goes in again, the first thing to print is which of NR and SM::BM is the blocker for the shapes this model
+actually launches - if the kernel is instantiated with NR = true or TM != 4, the guard has to change, not the code.
