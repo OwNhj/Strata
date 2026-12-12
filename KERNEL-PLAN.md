@@ -1116,3 +1116,21 @@ at 63K tokens, so its ceiling is at most about 7 points there (11 percent at 188
 
 Decision: attention. It is eight times the next lever, and its wall is the shared-memory budget
 (46 of 52 KB, one block per SM, so the gather, QK, softmax and P.V all pay their latency in full).
+
+## Round 27: the LDS/occupancy theory does not survive its first test
+
+pa_launch already exposes STRATA_PA_TRIM (0/1/2, default 2): padding rows out of LDS, 2 also the 72-byte V rows.
+Upstreams own comment says the arithmetic and output bits are identical across the variants, only the blocks per WGP change.
+
+| arm | x2/x3 (tok/s) | median |
+|---|---|---|
+| baseline | 3765.5 / 3757.8 / 3762.1 | 3762.1 |
+| PA_FAST=1 (SPLIT off, half the MMA work) | 4143.1 / 3778.6 / 3774.2 | 3778.6 (+0.4) |
+| PA_TRIM=0 (more LDS, fewer blocks per WGP) | 3771.4 / 3765.1 | 3768.3 (+0.2) |
+
+Neither the matrix work nor the shared-memory footprint moves the number. So the one-block-per-SM story
+that the LDS budget suggested is not the limiter - or the trim variants do not change the resident block
+count either way. Either way, reducing LDS is not the lever, and the goal premise needs replacing.
+
+What still stands: the phase is 38.7 percent of the prefill at 63K and skipping it entirely gives +55.8 percent.
+What is falsified: that the LDS budget (and hence occupancy) explains it.
