@@ -1239,3 +1239,19 @@ not against 590 GFLOP/s.
 
 That bounds the prize: the expert GEMM is 6.1 percent of the prefill (measured by skipping it), so even a 2x
 faster kernel returns about 3 percent.
+
+### microbench, tuned fragment loads (8-byte vector per lane)
+
+| shape | SIMT naive | IU8 | speedup |
+|---|---:|---:|---:|
+| M=64 N=512 K=2048 | 590 GFLOP/s | 7,216 GFLOP/s | 12.2x |
+| M=1024 N=512 K=2048 | 1,312 GFLOP/s | 17,585 GFLOP/s | 13.4x |
+
+So the matrix core is fast, but this bench is still 6x away from the shipping kernel: the expert GEMM does
+3,553 ms of the 16,879 ms prefill for 63,503 tokens, at ~6 GFLOP per token that is ~381 TFLOP in 3.55 s,
+about 107 TFLOP/s. My IU8 version reaches 17.6 TFLOP/s because it has no shared-memory staging, no
+pipelining and 64-thread blocks; it is a speed-of-light probe, not a contender.
+
+The consequence for this goal: a rewrite only pays if it beats i8_expert.cuh, not a naive dot product. That
+means a staged, pipelined grouped GEMM has to land above ~107 TFLOP/s, and the ceiling for the whole segment
+is 6.1 percent. Effort is high, the prize is at most ~3 percent.
