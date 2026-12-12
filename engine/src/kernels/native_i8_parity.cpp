@@ -27,6 +27,7 @@
 namespace k = strata::kernels;
 
 namespace {
+double g_i8_ms = 0.0;
 
 int g_fail = 0, g_run = 0, g_skipped = 0;
 
@@ -174,9 +175,11 @@ struct Setup {
     std::vector<float> result(bool i8, int junk, cudaStream_t s) {
         ck(cudaMemsetAsync(out, 0xFF, out_floats * 4, s), "memset");   // (on the same stream: a legacy-stream cudaMemset is not ordered against a non-blocking stream)
         ck(cudaMemsetAsync(scr, junk, scr_bytes, s), "memset");
+        const auto t0 = std::chrono::high_resolution_clock::now();
         if (i8) k::native_expert_i8(L, ptr, start, n, dst, tok, cap, cap, xq8, scr, out, s);
         else k::native_expert_grouped(L, ptr, start, n, dst, tok, cap, cap, xq, scr, out, s, 0);
         ck(cudaStreamSynchronize(s), "sync");
+        if (i8) g_i8_ms += std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
         std::vector<float> o(out_floats);
         ck(cudaMemcpy(o.data(), out, o.size() * 4, cudaMemcpyDeviceToHost), "out");
         return o;
@@ -468,5 +471,6 @@ int main() {
     if (g_run == 0) { std::printf("native_i8_parity: nothing ran (%d skipped: not covered on this device)\n", g_skipped); return 77; }
     if (g_skipped) std::printf("native_i8_parity: %d format rows skipped: not covered on this device\n", g_skipped);
     std::printf("native_i8_parity: %s\n", g_fail ? "FAILED" : "all ok");
+    std::printf("native_expert_i8 total kernel time %.1f ms%c", g_i8_ms, 10);
     return g_fail ? 1 : 0;
 }

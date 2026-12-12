@@ -1840,3 +1840,26 @@ tile mapping are all verified against the grouped reference. What cannot be meas
 because this configuration never calls native_expert_i8 (it is the peer path; the experts run through mmq + bf16
 WMMA). That part of the goal has to wait for a configuration that takes the peer path, or a decision to route the
 experts through it.
+
+## 2026-12-12: measured - the IU8 path is 29 percent SLOWER than the dot4 path
+
+The parity harness now times the native_expert_i8 calls themselves (chrono around the launch plus a sync, summed
+over every case it runs):
+
+    STRATA_IU8_EXPERT=0 (dot4)   : 3105.0 ms
+    STRATA_IU8_EXPERT=1 (IU8)    : 3991.8 ms      1.286x slower
+
+Both runs do the identical work and both pass; only the inner loop differs. So on this workload the matrix core
+loses to the dot-product path, and the reasons are visible in the design:
+
+  - the tile is 16x16, so each MMA covers 256 outputs while a dot4 covers 4 products of one; the fixed per-tile
+    work (reading the two fragments, the per-block fold, the shared-memory exchange and its __syncthreads) is large
+    relative to the arithmetic;
+  - the exchange writes BM x 64 floats to shared and reads them back - that is one full round trip per launch
+    that the dot4 path never pays;
+  - sudot4 is one instruction for 4 products and the loop is already unrolled and prefetched, so the dot4 side is
+    not the naive baseline the MMA was supposed to beat.
+
+That answers the question the goal was built on, in the negative: converting the expert dot-product kernel to the
+IU8 matrix core does not pay off at these tile sizes. The correct conclusion is to leave STRATA_IU8_EXPERT off
+(its default) and keep the measurement harness so any future tile size can be re-tested in minutes.
