@@ -1785,3 +1785,20 @@ the first attempt compared a global index against a tile-local count, which skip
 
 So the arithmetic is right for the ordinary shapes, the output is deterministic, and one shape (carved at BM = 48)
 is still wrong. Branch at /tmp/i8_expert_iu8_wip5.cuh.
+
+## 2026-12-12: three hypotheses about the carved failure, all falsified
+
+Tried, each with a full parity run:
+  1. fold guard over the tile-local slot instead of the global index  -> no change (860 / 97 carved)
+  2. slice-granular guard (gg * 8 >= nv), matching the SIMT path     -> no change (860 / 97)
+  3. fall back to SIMT whenever nv < BM                               -> no change, so in the carved runs nv
+                                                                         still equals BM: the carving is not
+                                                                         a short tile, it is scattered entries.
+
+So the carved error is not about a partly filled tile. Next step is to stop guessing and print: for one carved
+call, the eight int32 the MMA gives for a tile against the eight the SIMT path builds for the same slots, plus the
+entry/destination mapping for that call. The harness already runs both paths side by side, so the print belongs in
+the carved check, not in the kernel.
+
+State: deterministic, correct for every ordinary shape, wrong only where entries are scattered. Branch at
+/tmp/i8_expert_iu8_wip6.cuh; engine reverted, service healthy.
