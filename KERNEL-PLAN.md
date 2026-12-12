@@ -1094,3 +1094,25 @@ The map is now:
 
 Attention is eight times the next best lever, and its wall is the 46 of 52 KB LDS budget
 (one block per SM). That is where any real work belongs.
+
+## Round 26: select cannot be skipped for a direct ceiling - bounded by its share instead
+
+Probe: break out of the per-batch select loop (prefill.cpp:5953) under STRATA_SEL_SKIP. The request came
+back 503 (the selection feeds the attention, so an empty selection ends the request). No direct number.
+
+Bounded instead: the phase timing of the last valid run puts qsa select at 1078 ms of 15396 (7.0 percent)
+at 63K tokens, so its ceiling is at most about 7 points there (11 percent at 188K). That is below the
+10 percent bar this goal set, and it is also the phase where six hypotheses were already falsified.
+
+## Final map for this goal
+
+| phase | ceiling | how measured |
+|---|---|---|
+| qsa attn | +55.8 percent | skipped whole phase; 3 independent processes |
+| expert GEMM (native) | +6.1 percent | skipped native_expert_i8; verified by phase drop |
+| qsa select | at most ~7 percent at 63K | bounded by its phase share; direct skip ends the request |
+| hc top-two phases | +2.2 percent | skipped both kernels |
+| the two CUDA-only ports | 0 | 3x3 independent-process A/B |
+
+Decision: attention. It is eight times the next lever, and its wall is the shared-memory budget
+(46 of 52 KB, one block per SM, so the gather, QK, softmax and P.V all pay their latency in full).
