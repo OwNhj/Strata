@@ -1,0 +1,299 @@
+{
+ "schema": 1,
+ "tool": "tools/strata_bench.py",
+ "date": "2026-12-12",
+ "params": {
+  "runs": 1,
+  "think": false,
+  "clients": 0,
+  "long": false,
+  "started_server": false,
+  "command": "python tools/strata_bench.py --runs 1"
+ },
+ "elapsed_s": 16.841968536376953,
+ "machine": {
+  "gpu": [
+   "AMD Radeon RX 9070 XT"
+  ],
+  "gpu_vram_mib": 32624.0,
+  "gpu_driver": null,
+  "gpu_detail": [
+   {}
+  ],
+  "cuda": null,
+  "engine_build": null,
+  "cpu": "AMD EPYC 7452 32-Core Processor",
+  "cpu_cores": 32,
+  "storage": "sda     WDC WD2000FYYZ-01UL1B2     sata; sdb     TOSHIBA DT01ACA050         sata; nvme1n1 UMIS RPJTJ128RDE1MWY       nvme; nvme0n1 HUANINFOX PCIe 4.0 SSD 2TB nvme",
+  "cpu_threads": 64,
+  "ram_gib": 123.4,
+  "os": "Linux 7.0.0-48-generic",
+  "python": "3.14.4",
+  "strata_version": "0.1.78",
+  "strata_commit": null,
+  "engine_version": "0.1.78",
+  "model": "Qwen4-35B-A3B-UD-Q5_K_XL",
+  "quant": null,
+  "context": 1048576,
+  "parallel_slots": 1,
+  "config": {},
+  "launch": null,
+  "engine_info": {
+   "model": "Qwen4-35B-A3B-UD-Q5_K_XL",
+   "max_context": 1048576,
+   "images": true,
+   "gen": 1,
+   "version": "0.1.78",
+   "logit_bias": 1,
+   "context": 1048576,
+   "kv": "k8v4",
+   "kv_resident": 0,
+   "expert_slots": 10240,
+   "experts": 10240,
+   "expert_cache_mib": 23023,
+   "expert_slots_primary": 7483,
+   "expert_cache_primary_mib": 16824,
+   "spec": 5,
+   "mtp_max": 3,
+   "lookup": 3,
+   "vram_free_mib": 624,
+   "cvec": 0,
+   "arena_mib": 23024,
+   "pool_workers": 28,
+   "pcie_frac": "0.15",
+   "spec_min_p": "0.15",
+   "conversation_cache_mib": 0,
+   "conversation_cache_slots": 4,
+   "conversation_cache_min_free_mib": 2560,
+   "conversation_cache_min_tokens": 0,
+   "tail_role_token": -1,
+   "vram_elastic": 0,
+   "prefill_cap": 32768,
+   "prefill_stages": 1,
+   "stream_all_min": 2304,
+   "prefill_pipe": 0,
+   "engine": "0.1.78",
+   "drafting": "mtp",
+   "drafting_note": "Drafting: MTP (DFlash2 is for Qwen3.8-Flash-Next only)"
+  },
+  "vram_after": {
+   "elastic": false
+  }
+ },
+ "results": {
+  "chat": {
+   "requests": [
+    {
+     "ok": true,
+     "err": null,
+     "ttft_s": 0.345,
+     "total_s": 1.196,
+     "prompt_tokens": 62,
+     "reused_tokens": 0,
+     "read_tokens": 62,
+     "generated_tokens": 100,
+     "prompt_tps": 198.2,
+     "prompt_tps_source": "engine",
+     "decode_tps": 115.5,
+     "decode_tps_source": "engine",
+     "prompt_ms": 312.8,
+     "decode_ms": 865.9,
+     "drafts_offered": 80,
+     "drafts_accepted": 59,
+     "run": 0,
+     "prompt": 0
+    },
+    {
+     "ok": true,
+     "err": null,
+     "ttft_s": 0.314,
+     "total_s": 1.426,
+     "prompt_tokens": 54,
+     "reused_tokens": 0,
+     "read_tokens": 54,
+     "generated_tokens": 100,
+     "prompt_tps": 192.2,
+     "prompt_tps_source": "engine",
+     "decode_tps": 88.6,
+     "decode_tps_source": "engine",
+     "prompt_ms": 281.0,
+     "decode_ms": 1128.3,
+     "drafts_offered": 104,
+     "drafts_accepted": 45,
+     "run": 0,
+     "prompt": 1
+    },
+    {
+     "ok": true,
+     "err": null,
+     "ttft_s": 0.331,
+     "total_s": 1.403,
+     "prompt_tokens": 57,
+     "reused_tokens": 0,
+     "read_tokens": 57,
+     "generated_tokens": 100,
+     "prompt_tps": 190.9,
+     "prompt_tps_source": "engine",
+     "decode_tps": 92.0,
+     "decode_tps_source": "engine",
+     "prompt_ms": 298.6,
+     "decode_ms": 1087.5,
+     "drafts_offered": 103,
+     "drafts_accepted": 47,
+     "run": 0,
+     "prompt": 2
+    }
+   ],
+   "decode_tps": {
+    "median": 92.0,
+    "min": 88.6,
+    "max": 115.5,
+    "n": 3
+   },
+   "ttft_s": {
+    "median": 0.331,
+    "min": 0.314,
+    "max": 0.345,
+    "n": 3
+   },
+   "generated_tokens": {
+    "median": 100,
+    "min": 100,
+    "max": 100,
+    "n": 3
+   },
+   "prompt_tokens": {
+    "median": 57,
+    "min": 54,
+    "max": 62,
+    "n": 3
+   }
+  },
+  "prompts": {
+   "4K": {
+    "target_tokens": 4096,
+    "requests": [
+     {
+      "ok": false,
+      "err": "{'type': 'server_error', 'message': \"the model's output became non-finite (NaN) twice in a row (#879); the engine has dropped its cached state - send the request again\"}",
+      "ttft_s": null,
+      "total_s": 2.029,
+      "prompt_tokens": null,
+      "reused_tokens": null,
+      "read_tokens": null,
+      "generated_tokens": 0,
+      "prompt_tps": null,
+      "prompt_tps_source": null,
+      "decode_tps": null,
+      "decode_tps_source": null,
+      "prompt_ms": null,
+      "decode_ms": null,
+      "drafts_offered": null,
+      "drafts_accepted": null,
+      "run": 0
+     }
+    ],
+    "prompt_tps": null,
+    "ttft_s": null,
+    "prompt_tokens": null,
+    "reused_tokens": null
+   },
+   "16K": {
+    "target_tokens": 16384,
+    "requests": [
+     {
+      "ok": false,
+      "err": "{'type': 'server_error', 'message': \"the model's output became non-finite (NaN) twice in a row (#879); the engine has dropped its cached state - send the request again\"}",
+      "ttft_s": null,
+      "total_s": 7.533,
+      "prompt_tokens": null,
+      "reused_tokens": null,
+      "read_tokens": null,
+      "generated_tokens": 0,
+      "prompt_tps": null,
+      "prompt_tps_source": null,
+      "decode_tps": null,
+      "decode_tps_source": null,
+      "prompt_ms": null,
+      "decode_ms": null,
+      "drafts_offered": null,
+      "drafts_accepted": null,
+      "run": 0
+     }
+    ],
+    "prompt_tps": null,
+    "ttft_s": null,
+    "prompt_tokens": null,
+    "reused_tokens": null
+   }
+  },
+  "agent": {
+   "corpus": "repo_docs",
+   "corpus_files": [
+    "README.md",
+    "docs/HOW_IT_WORKS.md",
+    "docs/DETAILS.md",
+    "docs/INSTALL.md",
+    "docs/MODELS.md"
+   ],
+   "corpus_sha256": "2b6bc69bda66",
+   "sessions": [
+    [
+     {
+      "ok": false,
+      "err": "{'type': 'server_error', 'message': \"the model's output became non-finite (NaN) twice in a row (#879); the engine has dropped its cached state - send the request again\"}",
+      "ttft_s": null,
+      "total_s": 0.469,
+      "prompt_tokens": null,
+      "reused_tokens": null,
+      "read_tokens": null,
+      "generated_tokens": 0,
+      "prompt_tps": null,
+      "prompt_tps_source": null,
+      "decode_tps": null,
+      "decode_tps_source": null,
+      "prompt_ms": null,
+      "decode_ms": null,
+      "drafts_offered": null,
+      "drafts_accepted": null,
+      "run": 0,
+      "turn": 0
+     }
+    ]
+   ],
+   "hit_pct": null,
+   "reread_tokens": {
+    "median": 0,
+    "min": 0,
+    "max": 0,
+    "n": 1
+   },
+   "new_tokens": {
+    "median": 0,
+    "min": 0,
+    "max": 0,
+    "n": 1
+   },
+   "turn_ttft_s": null,
+   "last_turn_prompt_tokens": null,
+   "turn_decode_tps": null,
+   "first_turn_ttft_s": null
+  },
+  "clients": {},
+  "skipped": {},
+  "failures": [
+   {
+    "where": "4K",
+    "error": "{'type': 'server_error', 'message': \"the model's output became non-finite (NaN) twice in a row (#879); the engine has dropped its cached state - send the request again\"}"
+   },
+   {
+    "where": "16K",
+    "error": "{'type': 'server_error', 'message': \"the model's output became non-finite (NaN) twice in a row (#879); the engine has dropped its cached state - send the request again\"}"
+   },
+   {
+    "where": "agent",
+    "error": "{'type': 'server_error', 'message': \"the model's output became non-finite (NaN) twice in a row (#879); the engine has dropped its cached state - send the request again\"}"
+   }
+  ]
+ }
+}

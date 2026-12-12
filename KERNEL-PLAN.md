@@ -903,3 +903,25 @@ gr_write(Rc, bo, inj)   -> R             // 写回 1.34 GB
 同一条命令、同一份代码，偶尔有 1/3 的进程整体掉到 ~2,900 / 3,604（约 −11%）。
 这与开关无关、与温度无关（33-43 °C）。最可能是进程启动时**显存/卡位分配**的抽签（哪块卡装主干、
 peer 缓存放哪、是否走 PCIe）。它是**进程级**的，不是运行内的漂移 —— 所以只要"每臂 3 个独立进程、取中位"就能驯服它。
+
+## Round 16：想在可信协议下量 hc 的天花板，被"正确性"挡住了
+
+### 尝试
+
+在 `STRATA_HC_SKIP=1` 下同时跳过 `gr_write_norm_rs_kernel` 与 `gr_mix_r_kernel`，
+跑 3 个独立进程 × 1 次 bench —— **三次都没有输出**。
+
+### 原因（引擎日志）
+
+```
+strata serve: non-finite logits (#879) in a first decode window at position 545
+[strata] the engines logits became non-finite again on the retry: the request ends with an error
+
+## Round 16
+
+Skipping the HC write and mix kernels together breaks correctness: the engine reports
+non-finite logits at the first decode window (log: non-finite logits #879), so the bench
+cannot finish and the ceiling cannot be measured that way. Reverted the ablation, rebuilt
+clean (0 errors), service restored. Net gain still 0.
+Next: measure the ceiling with PP-only requests (send_file reads the prefill rate from the
+engine log even when the request fails), 3 independent processes x 1 run each.
