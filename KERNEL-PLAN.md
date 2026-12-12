@@ -1449,3 +1449,22 @@ There is no cp.async equivalent on this target for bulk staging.
 Conclusion for the goal: the pure-register ceiling is ~400 TFLOP/s, the reachable GEMM is 100-120 (25-30 percent),
 and the gap is the cost of feeding the matrix core out of shared memory with the copy instructions the ISA
 gives us. Getting past this needs a different staging primitive, not another tile shape.
+
+## 2026-12-12: the IU8 expert core with per-block scales is exact
+
+tools/iu8_expert.cu is the reusable half of the expert rewrite: a 16x16 IU8 tile that walks K 32 values at a
+time (two 16-wide MMA steps) and folds that block-s scale pair into a float accumulator, because the K-quants
+put one scale on every 32 values and an int8 accumulator cannot carry it across blocks.
+
+Verified against a float reference on random data, M=16 N=16 K=256, 8 blocks:
+  max abs err 1.9e-06 on max |ref| 25.05 - float rounding only, the int32 accumulation is exact.
+
+What is left is the per-format half, in the order the UD-Q5_K_XL pack needs it:
+1. Q5_K (13) gate/up: 176-byte blocks, w = d*m*q + min - the min rides the same hoist the shared-memory
+   version already uses for its activation sums;
+2. Q6_K (14) down: 210-byte blocks, two int8 scales per 32 values, and the -32 centring can move out of the
+   per-value decode into one correction per half-block, since sum(A*(q-32)) = sum(A*q) - 32*sum(A);
+3. Q8_0 (8) where a layer uses it.
+
+The decoder output the kernel wants is exactly what the engine-s i8_convert<T> already produces: 8 words of
+4 int8 in natural order plus m0/m1 and the float base. So the formats plug into this core without touching it.
