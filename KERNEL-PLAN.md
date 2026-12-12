@@ -1220,3 +1220,22 @@ So the whole attention kernel now runs on the IU8 matrix core when STRATA_PA_I8=
 Neutral, as everything else on this kernel - the loop conversions were never the wall.
 
 Not converted: prompt_attn_wmma_halo_kv_kernel and the v70/v3 variants (not on this dispatch path).
+
+## 2026-12-12: IU8 microbenchmark on the expert GEMM shape
+
+tools/i8_wmma_bench.cu, gfx1201, M=64 N=512 K=2048 int8:
+
+| path | ms | GFLOP/s |
+|---|---:|---:|
+| SIMT int8 dot (naive 4x4 per lane) | 0.227 | 590 |
+| IU8 WMMA | 0.026 | 5202 |
+| speedup | | 8.8x |
+
+IMPORTANT caveat before anyone reads 8.8x as the prize: the SIMT side of this bench is a naive kernel, not
+i8_expert.cuh. The real expert GEMM does about 3,553 ms of the 16,879 ms prefill for 63,503 tokens; at roughly
+6 GFLOP per token that is ~360 TFLOP in 3.55 s, about 100 TFLOP/s effective. So the shipping kernel is already
+an order of magnitude ahead of the naive baseline in this bench, and IU8 would be competing against ~100 TFLOP/s,
+not against 590 GFLOP/s.
+
+That bounds the prize: the expert GEMM is 6.1 percent of the prefill (measured by skipping it), so even a 2x
+faster kernel returns about 3 percent.
