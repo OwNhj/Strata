@@ -1070,3 +1070,27 @@ by the stop script matching its own command line, so this number stands unverifi
 
 Recorded as: expert GEMM ceiling NOT established. Attention remains the only phase with a measured, large
 ceiling (+55.8 percent, with QK 9.5 / P.V 9.0 / K gather 9.3 and the rest spread thin).
+
+## Round 25: the expert GEMM ceiling, measured with a verified probe
+
+First probe hit the wrong entry (native_expert_i8_prompt); the phase timing proved it: gemm gate/up stayed
+at 3553 ms. The real entry is native_expert_i8 (iq_kernels.cu:7413). With that one skipped:
+
+| | PP | GPU timeline | gemm gate/up | qsa attn |
+|---|---:|---:|---:|---:|
+| baseline | 3762.1 | 16879 ms | 3553 ms (21.8%) | 5963 ms (36.6%) |
+| expert GEMM skipped | 3992.8 | 15396 ms | 2522 ms (16.4%) | 5965 ms (38.7%) |
+
+So the native expert GEMM is worth about +6.1 percent PP (and 1031 ms of the phase; the remaining
+2522 ms in that line is the Q4S grouped path and the shared/dense work, not this GEMM).
+
+The map is now:
+| phase | ceiling |
+|---|---|
+| qsa attn | +55.8 percent |
+| expert GEMM (native) | +6.1 percent |
+| hc top-two | +2.2 percent |
+| the two ports | 0 |
+
+Attention is eight times the next best lever, and its wall is the 46 of 52 KB LDS budget
+(one block per SM). That is where any real work belongs.
