@@ -1612,3 +1612,13 @@ per-32-value scale fold. Fitting them into i8_kernel needs three things that the
 
 None of that is speculative any more - the offsets, the halves and the signedness are all measured. It is one
 focused round of code.
+
+## 2026-12-12: the scratch fits - s_w is 18 KB and free once the K loop ends
+
+I8Smem: SZ_W = 64 * 36 dwords = 9,216 B per stage buffer, two buffers = 18,432 B. A BM x 64 float exchange
+table is 16,384 B at BM = 64, so the whole exchange fits inside the weight staging area that the kernel stops
+using the moment the K loop ends - exactly what the gate/up epilogue already does with .
+
+So the integration needs no extra shared memory and no change to the 48 KB static_assert. The three pieces are
+now all sized and measured: the int32 tile (verified exact), the per-block float fold, and the exchange through
+the freed weight buffers.
