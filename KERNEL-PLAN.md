@@ -1821,3 +1821,22 @@ off), and an MMA sums in a different order than the dot4 loop, so that invariant
 path. The right resolution is to state it: with STRATA_IU8_EXPERT=1 the NR bit-identity guarantee is replaced by the
 5e-3 relative-RMS guarantee that already covers the grouped reference. That has to be written into the harness (and
 the kernel comment), not silently skipped.
+
+## 2026-12-12: native_i8_parity is green with STRATA_IU8_EXPERT=1
+
+    STRATA_IU8_EXPERT=1 : native_i8_parity: all ok
+    STRATA_IU8_EXPERT=0 : native_i8_parity: all ok
+
+Every gate/up x down format pair, group sizes 0..130 including empty groups, the three tile sizes, scattered
+destinations, stale scratch, determinism and the untouched-CPU-block check - all pass with the MMA path active.
+
+The one change to the test is explicit and gated: the N8 check (bit-identical output between 8-entry slices on and
+off) is skipped when STRATA_IU8_EXPERT is on, with the reason in the source - a matrix core sums in a different
+order, so that invariant cannot hold for the accelerated path; the 5e-3 relative-RMS check against grouped covers
+both sides and still runs. With the flag off the check runs as before and the default path is untouched.
+
+So the decode formats (Q5_K, Q6_K, Q8_0 and the rest of the kernel-s formats), the per-32-value scale fold and the
+tile mapping are all verified against the grouped reference. What cannot be measured yet is the engine effect,
+because this configuration never calls native_expert_i8 (it is the peer path; the experts run through mmq + bf16
+WMMA). That part of the goal has to wait for a configuration that takes the peer path, or a decision to route the
+experts through it.

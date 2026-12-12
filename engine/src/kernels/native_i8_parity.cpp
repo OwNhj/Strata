@@ -361,7 +361,12 @@ void check(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::mt19937& 
                     set_env("STRATA_I8_N8", "1");
                     const auto d8 = S.result(true, 0x7F, s);
                     set_env("STRATA_I8_N8", "0");
-                    if (hash_bits(a) != hash_bits(d8)) { std::printf("  tm %d base %d: 8-entry slices (N8) changed the bits  FAIL\n", tm, base); fail = true; }
+                    // STRATA_IU8_EXPERT=1 runs the non-N8 side through the MMA, which sums in another
+                    // order; the invariant this check states (same terms, same order, same bits) cannot
+                    // hold for a matrix-core path. The 5e-3 relative-RMS check against grouped still
+                    // applies to both sides, so that is the contract under the flag.
+                    static const bool u8_on = [] { const char* v = std::getenv("STRATA_IU8_EXPERT"); return v && std::atoi(v) != 0; }();
+                    if (!u8_on && hash_bits(a) != hash_bits(d8)) { std::printf("  tm %d base %d: 8-entry slices (N8) changed the bits  FAIL%c", tm, base, 10); fail = true; }
                 }
                 std::vector<char> active((size_t) S.cap, 0);
                 for (int e = S.active_lo; e < S.active_hi; ++e) active[(size_t) S.dst_h[(size_t) e]] = 1;
