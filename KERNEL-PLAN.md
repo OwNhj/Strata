@@ -1658,3 +1658,25 @@ Before any more IU8 work: find the kernel that actually runs - log it from nativ
 template that was instantiated, the group sizes) rather than from device printf, then redo the A/B on THAT kernel.
 
 The engine file is reverted; service restored.
+
+## 2026-12-12 FOUND IT: native_expert_i8 only runs when peer_i8 is set
+
+A host fprintf at the entry of native_expert_i8, built clean and run on the full 63,483-token prompt, printed
+nothing. So the function is never called for this configuration.
+
+prefill.cpp around line 7601:
+    if (peer_i8) {
+        ... native_expert_grouped(...)   // i8_few
+        ... native_expert_i8(...)        // otherwise
+    }
+
+native_expert_i8 is the PEER int8 expert path. Without peer_i8 (a single card, this config) the experts run
+somewhere else entirely, which is why the device printf inside i8_kernel never appeared and why every A/B I ran
+on it measured noise.
+
+That also means the 6.1 percent figure in the earlier notes cannot be attributed to this kernel in this setup, and
+the whole IU8-on-i8_kernel line of work has been optimising a kernel this configuration does not execute.
+
+Next, before any more kernel work: find what the experts actually run here (the else branch of that if), and
+measure THAT. The verified IU8 pieces (the int32 tile over the 36-dword panels, exact; the per-32-value scale
+fold, exact) stay valid - they are just pointed at the wrong kernel so far.
