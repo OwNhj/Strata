@@ -962,3 +962,24 @@ in the matrix math. Next: sub-ablate inside the phase - QK, softmax, the P.V pro
 from the pools - to find which part carries the 10.8 s.
 
 Reverted the probe, rebuilt clean (0 errors), service restored.
+
+## Round 19: inside the attention phase, the matrix math is only a third
+
+Probes on the same protocol (2-3 independent processes, 63,503 tokens, prefill rate from the engine log):
+
+| arm | x2 (tok/s) | median | vs baseline |
+|---|---|---|---|
+| baseline | 3765.5 / 3757.8 / 3762.1 | 3762.1 | - |
+| QK MMA skipped | 4124.7 / 4113.0 | 4118.9 | +9.5 percent |
+| P.V MMA skipped | 4099.7 / 4098.4 | 4099.1 | +9.0 percent |
+| whole attention phase skipped | 5859.9 / 6361.4 / 5833.2 | 5859.9 | +55.8 percent |
+
+So the two matrix products together account for about 18.5 points of the 55.8; the remaining ~37 points
+sit in the rest of the phase: the K/V gather from the pools, the shared-memory staging, the softmax and
+the reductions. That is where the time actually is, and it explains why PA_FAST (halving the MMA work)
+measured neutral earlier: the math was never the wall.
+
+Next: probe the gather/staging separately (e.g. load zeros instead of the pool rows) to split the remaining
+37 points between memory movement and the softmax arithmetic.
+
+Reverted the probes, rebuilt clean, service restored.
