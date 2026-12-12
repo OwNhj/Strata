@@ -1001,3 +1001,21 @@ That shape matters: there is no single hot 30 percent to attack. The phase is la
 which is consistent with everything measured before (LDS 52 KB and the accumulators cap the waves).
 
 Reverted the probe, rebuilt clean, service restored.
+
+## Round 21: why the attention phase is diffuse - HIP runs the old kernel without async staging
+
+Source facts:
+- qsa_prompt_attn.cu:55  #if defined(__HIPCC__)  // AMD: no mma.sync / cp.async; the host keeps the old kernel
+- the HIP body starts at 2713; the CUDA bodies (cp.async staging, v3 double buffering) are inside #if !defined(__HIPCC__)
+- the gather in the HIP path is __ldg into registers, then a store to shared (line 2425): synchronous
+- the overlapping variant prompt_attn_fp16_v3_kernel needs G == 8 (launch_fp16_v3, if constexpr (G != 8) return false)
+  and is opt-in via STRATA_QSA_PA_V3 (default 0). Our geometry has G = n_head / n_head_kv = 40 / 8 = 5.
+
+So on this machine every chunk is: gather K/V (sync, ~9.3 points), then QK MMA (~9.5), then softmax,
+then P.V MMA (~9.0) - strictly serial. That is the shape the four probes measured, and it explains
+why each part is worth about the same: none of them is slow, they just never overlap.
+
+Plan for the real change: double buffer the gather in the HIP kernel - prefetch chunk c+1s K rows into registers while the block runs chunk cs QK/softmax/P.V, then store them to shared at the top of the next
+iteration. gfx12 also has __builtin_amdgcn_global_load_lds for a direct global-to-LDS path if the
+register route does not fit. Expected ceiling from the probes: up to ~9 points (the gather) plus whatever
+the overlap hides of the neighbouring stages.
