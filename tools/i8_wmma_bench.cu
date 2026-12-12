@@ -585,6 +585,67 @@ __global__ void __launch_bounds__(128) iu8_l_kernel(const int8_t* __restrict__ a
         }
 }
 
+
+// ---- M: 128 x 128 block tile with a 32-wide K chunk (24 KB of shared, so two blocks per CU still fit).
+// 8 warps as 4 (M) x 2 (N), warp tile 32 M x 64 N, 8 accumulators. Arithmetic intensity 128 FLOP/byte against
+// 85 for the 64 x 128 tile.
+constexpr int M_KC = 32, M_BM = 128, M_BN = 128, M_S = M_KC + 16;
+__global__ void __launch_bounds__(256) iu8_m_kernel(const int8_t* __restrict__ a, const int8_t* __restrict__ w,
+                                                    int M, int N, int K, int* __restrict__ out) {
+    __shared__ int8_t sA[2][M_BM * M_S];
+    __shared__ int8_t sB[2][M_BN * M_S];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int g = lane >> 4, l = lane & 15;
+    const int mw = warp >> 1, nw = warp & 1;          // 4 M warps x 2 N warps
+    const int mt = blockIdx.y * M_BM, nt = blockIdx.x * M_BN;
+    auto stage = [&](int buf, int kc) {
+        for (int i = tid; i < (M_BM + M_BN) * (M_KC / 16); i += 256) {
+            const int row = i / (M_KC / 16), pc = (i % (M_KC / 16)) * 16;
+            if (row < M_BM)
+                *reinterpret_cast<int4*>(&sA[buf][row * M_S + pc]) =
+                    *reinterpret_cast<const int4*>(&a[(size_t) (mt + row) * K + kc + pc]);
+            else
+                *reinterpret_cast<int4*>(&sB[buf][(row - M_BM) * M_S + pc]) =
+                    *reinterpret_cast<const int4*>(&w[(size_t) (nt + row - M_BM) * K + kc + pc]);
+        }
+    };
+    i8v8 acc[2][4];
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) acc[i][j] = i8v8{0,0,0,0,0,0,0,0};
+    stage(0, 0);
+    __syncthreads();
+    for (int kc = 0; kc < K; kc += M_KC) {
+        const int buf = (kc / M_KC) & 1;
+        if (kc + M_KC < K) stage(buf ^ 1, kc + M_KC);
+        const int8_t* arow = &sA[buf][(mw * 32 + l) * M_S];
+        const int8_t* brow = &sB[buf][(nw * 64 + l) * M_S];
+#pragma unroll
+        for (int ks = 0; ks < M_KC; ks += 16) {
+            i8v2 av[2], bv[4];
+#pragma unroll
+            for (int i = 0; i < 2; ++i) av[i] = *reinterpret_cast<const i8v2*>(arow + i * 16 * M_S + ks + g * 8);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) bv[j] = *reinterpret_cast<const i8v2*>(brow + j * 16 * M_S + ks + g * 8);
+#pragma unroll
+            for (int i = 0; i < 2; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) acc[i][j] = wmma_i8(av[i], bv[j], acc[i][j]);
+        }
+        if (kc + M_KC < K) __syncthreads();
+    }
+    const int base = (mt + mw * 32 + g * 8) * N + nt + nw * 64 + l;
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int b = base + i * 16 * N + j * 16;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) out[b + e * N] = acc[i][j][e];
+        }
+}
+
 }  // namespace
 
 int main() {
@@ -656,12 +717,16 @@ int main() {
     const float t_l = time_it([&] {
         iu8_l_kernel<<<dim3(N / J_BN, M / J_BM), 128>>>(da, dw, M, N, K, do3);
     });
+    const float t_m = time_it([&] {
+        iu8_m_kernel<<<dim3(N / M_BN, M / M_BM), 256>>>(da, dw, M, N, K, do3);
+    });
     const int peak_blocks = 1024, peak_iters = 4096;
     const float t_peak = time_it([&] {
         mma_peak_kernel<<<peak_blocks, 256>>>(peak_iters, do3);
     });
     std::printf("iu8 tuned     : %8.3f ms   %7.1f GFLOP/s\n", t_tuned, (2.0*M*N*K) / t_tuned / 1e6);
     std::printf("iu8 j 32x32   : %8.3f ms   %7.1f GFLOP/s\n", t_j, (2.0*M*N*K) / t_j / 1e6);
+    std::printf("iu8 m 128x128 : %8.3f ms   %7.1f GFLOP/s\n", t_m, (2.0*M*N*K) / t_m / 1e6);
     std::printf("iu8 l 128thr  : %8.3f ms   %7.1f GFLOP/s\n", t_l, (2.0*M*N*K) / t_l / 1e6);
     std::printf("iu8 k 32x64   : %8.3f ms   %7.1f GFLOP/s\n", t_k, (2.0*M*N*K) / t_k / 1e6);
     {

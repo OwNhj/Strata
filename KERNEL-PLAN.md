@@ -1386,3 +1386,21 @@ LDS vs direct loads, padded vs unpadded stride, swizzled vs linear order). The c
 What limits it: every operand byte has to come from somewhere, and the arithmetic intensity of a 64x128 tile
 is 85 FLOP/byte, so at the few-hundred GB/s the panels actually get, the matrix core cannot be fed past about
 this rate without much larger tiles - which do not fit in 64 KB of shared memory.
+
+### round 6: the bigger tile wins, as the arithmetic-intensity argument said it would
+
+One run, M=8192, so these compare against each other:
+
+| kernel | block tile | K chunk | shared | TFLOP/s |
+|---|---|---|---:|---:|
+| J | 64 x 128 | 64 | 30 KB | 81.8 |
+| K | 64 x 256 | 64 | 51 KB | 61.3 |
+| **M (new)** | **128 x 128** | 32 | 24 KB | **102.7** |
+| instruction ceiling | | | | 406 |
+
+128x128 with a 32-wide K chunk is 25 percent ahead of the best 64x128 in the same run, and it keeps shared at
+24 KB so two blocks still fit per CU. That is exactly what the intensity argument predicted (128 FLOP/byte
+against 85), and it is the first shape that both reuses well and stays resident.
+
+Next: 128x256 (36 KB, one block per CU) to see if the extra reuse outweighs the lost occupancy, and 16
+accumulators per warp for the 64x64 warp tile that shape needs.
