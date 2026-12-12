@@ -1038,3 +1038,22 @@ Two ways out, both real experiments:
    loaded straight into the P.V operand registers, freeing the union for a K double buffer.
 
 Neither is a local edit; both need a design pass before touching the kernel.
+
+## Round 23: the LDS budget, item by item (HD=256, QS=264, CH=32)
+
+| item | bytes | note |
+|---|---:|---|
+| qh[16][264] + ql[16][264] halves | 16.9 KB | 16 rows is the MMA tile shape; G=5 so 11 rows are zero padding |
+| union k/v (mode 3: V as fp16) | 16.9 KB | K int8 is 8.7 KB, V fp16 16.9 KB |
+| part[4][16][36] floats | 9.2 KB | q.k per dim group |
+| s[16][36] floats | 2.3 KB | the chunk probabilities |
+| ks/vs | 1.0 KB | |
+| total | ~46 KB | 52 KB budget -> one block per SM |
+
+One block per SM is the whole story of the diffuse nine-point losses: with a single resident block there is
+nothing to switch to while the gather waits on HBM, so every stage pays its latency in full. That is why
+removing any one stage frees about 9 points - the stages are serialised by occupancy, not by design alone.
+
+The largest single item is the Q staging (16.9 KB), and 11 of its 16 rows are zero padding for G=5.
+If the M=16 tile can be fed from 5 real rows (or if two chunks could share one q staging), that is the
+cheapest 10 KB of LDS on the table. Next round: check whether the QK tile loop can use a narrower M.
