@@ -1425,3 +1425,27 @@ is copied into shared by the threads, then __syncthreads, then the MMAs run. On 
 as __builtin_amdgcn_global_load_lds with s_barrier_signal/wait, so the staging of panel i+1 overlaps the
 compute of panel i instead of racing it. That is the same gap the CUDA path covers with cp.async, and it is
 exactly the mechanism this file lacks.
+
+### round 8: the optimum moves with M, and the async idea dies on instruction granularity
+
+M=32768 (four times the rows of the previous run):
+
+| kernel | M=8192 | M=32768 |
+|---|---:|---:|
+| 128 x 256 | 96.4 | **111.4** |
+| 64 x 128 | 82.6 | 87.8 |
+| 128 x 128 | 102.7 | 64.4 |
+| ceiling | ~400 | ~384 |
+
+So with plenty of rows the larger tile wins (111.4) and 128x128 falls back - the optimum is a function of M,
+which is exactly what a grouped GEMM has to schedule for. Best observed overall: 118.6 TFLOP/s (64x128 with a
+64-wide chunk, earlier run), current run best 111.4. Call it 100-120 TFLOP/s, 25-30 percent of the ceiling.
+
+The async staging idea does not survive contact with the ISA:  takes a size
+of 1, 2 or 4 bytes only (clang: invalid size value, size must be 1, 2, or 4). Staging a 16-byte piece would
+take four instructions instead of one int4 load plus one int4 store, so it cannot beat the synchronous copy.
+There is no cp.async equivalent on this target for bulk staging.
+
+Conclusion for the goal: the pure-register ceiling is ~400 TFLOP/s, the reachable GEMM is 100-120 (25-30 percent),
+and the gap is the cost of feeding the matrix core out of shared memory with the copy instructions the ISA
+gives us. Getting past this needs a different staging primitive, not another tile shape.
