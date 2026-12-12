@@ -1468,3 +1468,27 @@ What is left is the per-format half, in the order the UD-Q5_K_XL pack needs it:
 
 The decoder output the kernel wants is exactly what the engine-s i8_convert<T> already produces: 8 words of
 4 int8 in natural order plus m0/m1 and the float base. So the formats plug into this core without touching it.
+
+## 2026-12-12: the IU8 phase is format-agnostic - decoders do not need rewriting
+
+Read i8_kernel-s staging (i8_expert.cuh:650-690) closely and the per-format work stops at one line.
+
+store_w decodes a sub-block into exactly:
+  q[8]  - 8 words = 32 int8 codes, natural order  -> s_w
+  m0,m1 - the two per-half int8 scales             -> s_r.x/.y
+  base  - the float block scale                    -> s_r.z
+  minv  - the float minimum (min formats only)     -> s_r.w
+and the activation side stores d_x and the block-s code sum. After that point Q5_K, Q6_K, Q8_0 and every other
+format are the same bytes in the same places. i8_row_t then runs 8 dp4a (4 per half) and folds m0/m1.
+
+So the IU8 conversion is one phase, not one per format:
+  per 32-value block: one MMA per 16-wide half (2 per block), then
+  acc += (h0 * m0 + h1 * m1) * (base * ax)   and for min formats  + minv * sumA
+which is the same arithmetic i8_row_t does with 8 dp4a, at a quarter of the instructions.
+
+The only real work is the fragment layout: the LDS row is 36 dwords (32 codes + 4 pad), so a lane-s 8 codes are
+2 dwords at (row * 36 + blk * 8 + half * 2), which is a 2-dword read per operand - no repacking, no decode
+changes, no per-format code at all.
+
+Next: replace the NR=false compute loop (the 8 dp4a per (row, entry, block)) with that MMA path behind
+STRATA_IU8_EXPERT, keeping the LDS staging and the epilogue untouched.
