@@ -1698,3 +1698,21 @@ bf16 tensor core, not against a dot-product kernel. That is a numerics decision,
 
 The two verified pieces stay valid (the int32 tile over a 36-dword panel, exact; the per-32-value scale fold,
 exact) but their target has to be chosen again.
+
+## 2026-12-12: the IU8 branch activates in native_i8_parity, but is not correct yet
+
+There is already a GPU parity binary for exactly this job - build/q4_lite/native_i8_parity, a ctest that compares
+native_expert_i8 against native_expert_grouped over every gate/up x down format pair, group sizes 0..130 and all
+three tile sizes. It runs without the model or the service: 25x faster than an engine trial and it checks bits.
+
+With the branch re-applied:
+  [iu8] active BM=64 tiles=16   (and BM=48 tiles=12)
+So the code does run here - the model was simply not calling native_expert_i8 (that is the peer path).
+But: FAIL on tm 3 (BM = 48) - s the bits changed between runs s. The relative RMS against grouped stays inside
+its own tolerance (2.3e-03), so the math is close, but the output is not deterministic, which means some tile or
+staging slot is being read before it is written. Not correct yet; reverted so the tree stays at a known-good state.
+
+Working copy of the branch kept at /tmp/i8_expert_iu8_wip.cuh, patch script at /tmp/patch_iu8.py.
+
+Next: the determinism bug at BM = 48 (U8T = 12, U8P = 2). Suspect the exchange: entries 48..63 are outside BM but
+the read pattern still indexes them, and s_w is reused while a warp-s last store_w may not have landed.
