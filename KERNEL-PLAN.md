@@ -1593,3 +1593,22 @@ So the mapping to the engine-s shared layout is settled and needs no correction 
   D: out[(row, entry, sub-block)] = c[i], straight int32
 
 Both halves of the verification now pass: the scale core is EXACT and the panel mapping is IDENTICAL.
+
+## 2026-12-12: what the engine integration actually has to do (now that the mapping is exact)
+
+The two verified pieces are: the int32 dot over a 16x16 tile from the engine-s 36-dword panels, and the
+per-32-value scale fold. Fitting them into i8_kernel needs three things that the standalone harness did not:
+
+1. the accumulator has to be float and folded per 32-value block, because base/m0/m1/d_x differ per block and
+   the MMA sums over all of K. The fold happens in the MMA layout, which is fine - lane l knows its row (r0+l)
+   and its eight entries (g*8+i), so it can apply base[row]*m(row,half)*d_x[entry] itself;
+
+2. the existing kernel keeps acc[j][i] indexed by (row = tx+16i, entry = ty+16j), which is not the MMA layout.
+   So after the K loop the warp results go to a small shared scratch in (entry, row) order, one __syncthreads,
+   and each thread reads back the four by TM values it owns - that leaves the whole epilogue untouched;
+
+3. the warp-to-tile assignment has to be fixed for the whole K loop: ntiles = (BM/16) * (64/16), 8 warps, so
+   two tiles per warp at BM = 64.
+
+None of that is speculative any more - the offsets, the halves and the signedness are all measured. It is one
+focused round of code.
