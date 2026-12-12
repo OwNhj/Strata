@@ -942,3 +942,23 @@ at most 2.2 percent of PP. The goal asks for minus 30 percent on the six HC phas
 That is arithmetically out of reach from this segment, whatever the kernel does.
 
 Reverted the ablation, rebuilt clean (0 errors), service restored.
+
+## Round 18: the attention ceiling is +56 percent - it is the target
+
+Same protocol (3 independent processes, 1 request each, nonce, 63,503 tokens, prefill rate from the engine log).
+Probe: qsa_prompt_attn_batch returns early under STRATA_PA_SKIP (breaks correctness on purpose).
+
+| arm | x3 (tok/s) | median | prefill |
+|---|---|---|---|
+| A baseline | 3765.5 / 3757.8 / 3762.1 | 3762.1 | 16879 ms |
+| B attention phase skipped | 5859.9 / 6361.4 / 5833.2 | 5859.9 | 10833 ms |
+
+The attention phase is worth up to +55.8 percent PP (prefill -36 percent). At 63K it is 64 percent
+of the prefill (10.8 s of 16.9 s). Nothing else measured so far comes close: hc top-two phases 2.2 percent,
+two ports 0 percent.
+
+Earlier attempts (PA_FAST halving the MMA work, int8-TC, IU8 P.V) were all neutral, so the time is not
+in the matrix math. Next: sub-ablate inside the phase - QK, softmax, the P.V product, and the K/V gather
+from the pools - to find which part carries the 10.8 s.
+
+Reverted the probe, rebuilt clean (0 errors), service restored.
