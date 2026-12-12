@@ -1716,3 +1716,22 @@ Working copy of the branch kept at /tmp/i8_expert_iu8_wip.cuh, patch script at /
 
 Next: the determinism bug at BM = 48 (U8T = 12, U8P = 2). Suspect the exchange: entries 48..63 are outside BM but
 the read pattern still indexes them, and s_w is reused while a warp-s last store_w may not have landed.
+
+## 2026-12-12: with the nv guards the IU8 path is deterministic but wrong on the carved case
+
+Two guard changes (skip a tile whose first entry is past nv; zero acc for entries >= nv) removed the run-to-run
+nondeterminism completely - the same call now gives the same bits every time.
+
+What is left, measured on build/q4_lite/native_i8_parity with STRATA_IU8_EXPERT=1:
+  1. e8-entry slices (N8) changed the bits e - expected and unfixable: the N8 variant reorders the summation over
+     entry slices, and this kernel guarantees bit-identical output across its variants. An MMA sums in another
+     order, so bit-identity across NR on/off cannot hold while the isolates RMS against grouped stays inside its
+     own 5e-3 tolerance (2.3e-03 measured).
+  2. ecarved tm 3: relative RMS against grouped 7.863e-01 > 5e-3e - a REAL error, not a rounding difference. The
+     carved case is where a group does not fill a tile, and my tile/entry guards got that shape wrong.
+
+3012 FAIL lines in total. The tree is back at the committed state; the branch is at /tmp/i8_expert_iu8_wip2.cuh.
+
+Next: make native_i8_parity the loop - it costs about a minute per iteration instead of an engine restart - and
+drive it until the carved case passes; the N8 bit-identity check has to be excluded or redefined for this path,
+with the reasoning written down, not silently skipped.
