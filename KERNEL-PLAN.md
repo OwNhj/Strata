@@ -1680,3 +1680,21 @@ the whole IU8-on-i8_kernel line of work has been optimising a kernel this config
 Next, before any more kernel work: find what the experts actually run here (the else branch of that if), and
 measure THAT. The verified IU8 pieces (the int32 tile over the 36-dword panels, exact; the per-32-value scale
 fold, exact) stay valid - they are just pointed at the wrong kernel so far.
+
+## 2026-12-12: the experts here already run on the tensor core, in bf16
+
+Traced the non-peer branch of prefill.cpp (the one this config takes):
+    mmq::quantize -> mmq::Product -> P.run_ctx->run(gu, ps) -> gemm.cu
+and gemm.cu calls strata_wmma_gemm_bf16 / strata_wmma_gemm_f16 with the weights dequantized into a bf16 scratch
+(includes strata/kernels/dequant_bf16.hpp, gemm_dequant_side()/set_dequant_side()).
+
+So the active expert GEMM is already a tensor-core GEMM - FP16/BF16 WMMA over dequantized weights. native_expert_i8
+(the int8 dot-product kernel I have been patching) is the PEER path and does not run in this configuration.
+
+What that means for the IU8 line of work: it was aimed at a kernel this card never executes. Applying IU8 to the
+path that does run is a different change - the activations would have to be quantized to int8 (they are bf16
+today) and the weights already dequantize to bf16, so the comparison is int8 x int8 tensor core against
+bf16 tensor core, not against a dot-product kernel. That is a numerics decision, not just a kernel swap.
+
+The two verified pieces stay valid (the int32 tile over a 36-dword panel, exact; the per-32-value scale fold,
+exact) but their target has to be chosen again.
