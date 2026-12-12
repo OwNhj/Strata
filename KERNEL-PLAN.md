@@ -925,3 +925,20 @@ cannot finish and the ceiling cannot be measured that way. Reverted the ablation
 clean (0 errors), service restored. Net gain still 0.
 Next: measure the ceiling with PP-only requests (send_file reads the prefill rate from the
 engine log even when the request fails), 3 independent processes x 1 run each.
+
+## Round 17: the HC ceiling is measured, and it refutes the goal
+
+Protocol: 3 independent processes, one request each, nonce-prefixed, 63,503 tokens,
+prefill rate read from the engine log (the request itself errors, the prefill line is still written).
+
+| arm | x3 | median |
+|---|---|---|
+| A baseline | 3765.5 / 3757.8 / 3762.1 | 3762.1 |
+| D write+mix kernels skipped | 3841.4 / 3846.7 / 3844.6 | 3844.6 |
+
+Deleting the two largest HC phases outright gains +2.2 percent PP (16,526 ms vs 16,879 ms prefill).
+Their combined share of the 188K prefill is 9.1 percent, so perfect kernel work on them can return
+at most 2.2 percent of PP. The goal asks for minus 30 percent on the six HC phases and plus 3 percent PP.
+That is arithmetically out of reach from this segment, whatever the kernel does.
+
+Reverted the ablation, rebuilt clean (0 errors), service restored.
