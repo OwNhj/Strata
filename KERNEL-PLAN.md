@@ -1751,3 +1751,22 @@ guard is guarding the wrong axis there - the panels for rows past nr are stale, 
 are the ones that get read.
 
 Branch at /tmp/i8_expert_iu8_wip3.cuh. The harness loop costs about a minute per iteration.
+
+## 2026-12-12: the tile skip was the main bug - 860 RMS failures down to 97
+
+The guard added last round (skip a tile whose e0 is past nv) was wrong: a carved tile does not start at entry 0, so
+e0 is the tile-s aligned entry index while nv counts the entries the tile actually holds. Dropping the skip and
+keeping only the (ty + 16j) < nv read guard:
+
+  relative-RMS failures : 860 -> 97
+  total FAIL lines      : 3012 -> 4551
+
+Remaining failures by message:
+  about 2300  the bits changed between runs   - nondeterminism returned once every tile runs. Tiles past nv read
+                                                uninitialised panels and that reaches acc somewhere the < nv
+                                                guard does not cover, most likely the gate/up path, which reads
+                                                acc[j][0] and acc[j][1] before the entry check applies.
+  2151        8-entry slices N8 changed the bits - inherent: an MMA sums in a different order.
+  2           relative RMS, both inside the 5e-3 tolerance but failing another sub-check.
+
+Branch kept at /tmp/i8_expert_iu8_wip4.cuh. Engine reverted; service healthy.
