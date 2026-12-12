@@ -1185,3 +1185,20 @@ What still has to change for a real run:
 Groundwork committed: pa_i8v2 / pa_i8v8 / wmma_i8 next to wmma_f16, gfx12-only, nothing calls them yet,
 
 and the tree builds clean.
+
+## 2026-12-12: standard I8 WMMA on the QK path - done, measured, neutral
+
+STRATA_PA_I8=1 (default off, gfx12 only): Q is quantized per fragment to an int8 pair (c plus c2/128, about
+15 bits), K goes in as its existing codes (cd.kx is already 8 int8 per lane), the loop runs two wmma_i8 calls
+instead of two wmma_f16 calls, and the int32 accumulator is scaled by 16384/127.
+
+Paired A/B, same binary, 3 independent processes each:
+| arm | median tok/s |
+|---|---|
+| I8 on | 4126.9 |
+| I8 off | 4115.8 |
+
+Plus 0.27 percent: neutral, like PA_FAST and everything else on this kernel.
+
+Caveat: the box is running about 9 percent faster than when the 3762.1 baseline was taken, so only paired
+readings minutes apart are comparable from here on.

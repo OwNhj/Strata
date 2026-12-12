@@ -2741,6 +2741,7 @@ constexpr int PA_KL = 8;
 #define PA_KOFF(half) ((half) * 8)
 #define PA_ROW(i, half) ((half) * 8 + (i))
 #endif
+__device__ int g_pa_i8 = 0;   // STRATA_PA_I8: run the QK on the IU8 matrix core
 typedef _Float16 wh8 __attribute__((ext_vector_type(PA_KL)));
 // 2026-12-12 I8 WMMA groundwork: gfx12 IU8 matrix core, int8 operands straight from the codes the KV pool
 // already holds (K is int8 in shared for KV_MODE 3, and cd.kx[nt][kk] is exactly 2 int32 = 8 int8 per lane).
@@ -2835,6 +2836,11 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
     const float qup = ldexpf(1.0f, 14 - qe), qdown = ldexpf(scale_log2, qe - 14);
     // q A fragments of this wave's 64 dims: row = col (heads 12..15 zero), k = dim0 + kk*16 + PA_KOFF(half) + i
     wh8 qh[4], ql[4];
+#if STRATA_PA_WMMA && !STRATA_PA_GFX11
+    // STRATA_PA_I8: the same 8 values as an int8 pair (c + c2/128 covers ~15 bits, against FP16's hi+lo ~20),
+    // with v = x * qup (max ~2^14) mapped onto +-127, so the scale back out is 16384/127.
+    pa_i8v2 q8h[4], q8l[4];
+#endif
 #pragma unroll
     for (int kk = 0; kk < 4; ++kk) {
         float x[PA_KL];
@@ -2856,6 +2862,22 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
             qh[kk][i] = hi;
             ql[kk][i] = (_Float16) (v - (float) hi);
         }
+#if STRATA_PA_WMMA && !STRATA_PA_GFX11
+        {
+            int h0 = 0, h1 = 0, l0 = 0, l1 = 0;
+#pragma unroll
+            for (int i = 0; i < PA_KL; ++i) {
+                const float v = x[i] * qup * (127.0f / 16384.0f);
+                const int c = (int) rintf(fminf(fmaxf(v, -127.0f), 127.0f));
+                const int c2 = (int) rintf((v - (float) c) * 128.0f);
+                const int sh = 8 * (i & 3);
+                if (i < 4) { h0 |= (int) ((uint32_t) (uint8_t) (int8_t) c) << sh; l0 |= (int) ((uint32_t) (uint8_t) (int8_t) c2) << sh; }
+                else       { h1 |= (int) ((uint32_t) (uint8_t) (int8_t) c) << sh; l1 |= (int) ((uint32_t) (uint8_t) (int8_t) c2) << sh; }
+            }
+            q8h[kk] = pa_i8v2{h0, h1};
+            q8l[kk] = pa_i8v2{l0, l1};
+        }
+#endif
     }
 
     wf8 acc[4];
@@ -2934,11 +2956,26 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
 #pragma unroll
         for (int nt = 0; nt < 2; ++nt) {
             wf8 s = wf8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#if STRATA_PA_WMMA && !STRATA_PA_GFX11
+            if (g_pa_i8) {   // IU8: the K codes go in as they are, no int8 -> half conversion in the loop
+                pa_i8v8 si = pa_i8v8{0, 0, 0, 0, 0, 0, 0, 0}, sl = si;
 #pragma unroll
-            for (int kk = 0; kk < 4; ++kk) {
-                const wh8 b = i8_to_h(cd.kx[nt][kk]);
-                s = wmma_f16(qh[kk], b, s);
-                if constexpr (SPLIT) s = wmma_f16(ql[kk], b, s);
+                for (int kk = 0; kk < 4; ++kk) {
+                    const pa_i8v2 kb = *reinterpret_cast<const pa_i8v2*>(cd.kx[nt][kk]);
+                    si = wmma_i8(q8h[kk], kb, si);
+                    sl = wmma_i8(q8l[kk], kb, sl);
+                }
+#pragma unroll
+                for (int i = 0; i < 8; ++i)
+                    s[i] = ((float) si[i] + (float) sl[i] * (1.0f / 128.0f)) * (16384.0f / 127.0f);
+            } else
+#endif
+            {
+                for (int kk = 0; kk < 4; ++kk) {
+                    const wh8 b = i8_to_h(cd.kx[nt][kk]);
+                    s = wmma_f16(qh[kk], b, s);
+                    if constexpr (SPLIT) s = wmma_f16(ql[kk], b, s);
+                }
             }
             // the WMMA needs the whole wave: pin s here, so a store guard that only one half of the wave passes
             // (G <= 8: rows 8..15 are all padding) cannot pull the WMMAs into that branch
@@ -3726,6 +3763,11 @@ bool qsa_prompt_attn_batch_gated(const float* q, const QsaAttnPools& pools, cons
 
 bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream) {
+    {   // 2026-12-12 STRATA_PA_I8
+        static const int i8 = [] { const char* v = std::getenv("STRATA_PA_I8"); return v ? atoi(v) : 0; }();
+        cudaMemcpyToSymbol(g_pa_i8, &i8, sizeof(int));
+    }
+
     if (n_q <= 0) return true;
     bool volta = false, turing = false, t75 = false;   // per call, from the CURRENT device (a layer split can mix Turing with newer cards)
     {   // sm_75 or newer: the MMA above compiles for both.  sm_80+ runs the cp.async kernel (launch_i8); Turing has
