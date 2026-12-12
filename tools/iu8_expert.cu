@@ -102,9 +102,13 @@ __global__ void __launch_bounds__(32) iu8_panel_kernel(const uint32_t* __restric
     const int e0 = blockIdx.x * 16, r0 = blockIdx.y * 16;   // 16 entries (M) x 16 rows (N)
     const int k0 = blockIdx.z * 8;
     // A[l][k]: entry e0+l, its 8 codes at the same offset; B[k][l]: row r0+l (the MMA wants B[k][n], n = lane)
-    const i8v2 av = *reinterpret_cast<const i8v2*>(A + (size_t) (e0 + l) * I8_LD + k0 + g * 2);
-    const i8v2 bv = *reinterpret_cast<const i8v2*>(W + (size_t) (r0 + l) * I8_LD + k0);
-    const i8v8 c = wmma_i8(av, bv, i8v8{0, 0, 0, 0, 0, 0, 0, 0});
+    i8v8 c = i8v8{0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {   // 32 values = 4 dwords, one MMA covers 16, so two steps
+        const i8v2 av = *reinterpret_cast<const i8v2*>(A + (size_t) (e0 + l) * I8_LD + k0 + half * 4 + g * 2);
+        const i8v2 bv = *reinterpret_cast<const i8v2*>(W + (size_t) (r0 + l) * I8_LD + k0 + half * 4 + g * 2);
+        c = wmma_i8(av, bv, c);
+    }
     for (int i = 0; i < 8; ++i) out[(size_t) (r0 + l) * entries + (e0 + g * 8 + i)] = c[i];
 }
 
@@ -169,14 +173,18 @@ int main() {
         CKJ(hipMalloc(&dI, (size_t) rows * entries * 4 * sizeof(int)));
         CKJ(hipMemcpy(dW, bigW.data(), bigW.size() * 4, hipMemcpyHostToDevice));
         CKJ(hipMemcpy(dA, bigA.data(), bigA.size() * 4, hipMemcpyHostToDevice));
-        simt_panel_kernel<<<dim3(entries / 16, rows / 16, blocks), 32>>>(dW, dA, rows, entries, dS);
+        simt_panel_kernel<<<dim3(entries / 16, rows / 16, blocks), 256>>>(dW, dA, rows, entries, dS);
         iu8_panel_kernel<<<dim3(entries / 16, rows / 16, blocks), 32>>>(dW, dA, rows, entries, dI);
         CKJ(hipDeviceSynchronize());
         std::vector<int> hS((size_t) rows * entries * 4), hI((size_t) rows * entries * 4);
         CKJ(hipMemcpy(hS.data(), dS, hS.size() * 4, hipMemcpyDeviceToHost));
         CKJ(hipMemcpy(hI.data(), dI, hI.size() * 4, hipMemcpyDeviceToHost));
-        int bad = 0;
-        for (size_t i = 0; i < hS.size(); ++i) if (hS[i] != hI[i]) ++bad;
+        int bad = 0, shown = 0;
+        for (size_t i = 0; i < hS.size(); ++i)
+            if (hS[i] != hI[i]) {
+                if (shown < 4) { std::printf("  differ r=%zu e=%zu: simt %d iu8 %d%c", i / entries, i % entries, hS[i], hI[i], 10); ++shown; }
+                ++bad;
+            }
         std::printf("panel parity: %zu int32 compared, %d differ -> %s\n", hS.size(), bad, bad == 0 ? "IDENTICAL" : "MISMATCH");
         (void) hW; (void) hA;
     }

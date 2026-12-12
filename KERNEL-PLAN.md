@@ -1546,3 +1546,18 @@ quarter: one MMA covers 16 values (4 dwords), and a sub-block is 32 values, so t
 (half*4 added to the dword offset) before the two are equal. My patch for that did not apply (anchor mismatch)
 
 so the file still has the single-step version.
+
+## 2026-12-12: the panel mismatch is signedness, not layout
+
+After fixing the layout (A row = lane l, 2 dwords at half*4 + g*2) and launching the reference with 256
+threads, the two paths still differ on 256 of 1024 int32. The random panels contain bytes above 0x80, and that is
+the whole difference: __builtin_amdgcn_wmma_i32_16x16x16_iu8 is int8 x UNSIGNED int8 (the iu8 in the name), while
+the engine-s dot4 (sudot4 / v_dot4_i32_iu8 with both operands signed) is signed x signed. My probe never saw this
+because it used values in -10..10, where the counters of  all live in the byte range a signed read and an
+unsigned read still agree on.
+
+Consequence: feeding the engine-s int8 codes straight into IU8 is wrong for any block whose codes go negative
+relative to the operand that is read unsigned. The fix is the standard bias trick - xor 0x80 on one operand and
+subtract the 128-weighted sum of the other in the epilogue - which costs one more correction term per tile.
+
+That is the next thing to implement, and it is the last unknown in the mapping.
