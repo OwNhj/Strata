@@ -289,7 +289,7 @@ __global__ void __launch_bounds__(256) gr_write_norm_rs_kernel(float* __restrict
         if (xn16_lo) xn16_lo[xo + d] = bf_lo(x, h);
     }
 }
-#if 1  // 2026-12-11 port: one-block-per-token HC write compiles for HIP too
+#if !defined(__HIPCC__)
 // K9-C2 (STRATA_PF_FUSE_COMBINE_WRITE / STRATA_PF_FUSE_INJECT): 1-block-per-token deterministic HC write + next norm.
 // - Reads bo ONCE (instead of HC=4x) when FUSE_COMBINE=false.
 // - Fuses moe_combine directly into bo_v[GRW_PER4] registers when FUSE_COMBINE=true (0 bo DRAM traffic; bit-exact
@@ -2666,7 +2666,7 @@ __global__ void __launch_bounds__(S) gdn_out_norm_kernel(const float* __restrict
     const float v = oc * rsqrtf(ss / (float) S + eps) * gamma[col] * sigm(z[t * HV * S + head * S + col]);
     y16[(size_t) t * ld16 + (size_t) head * S + col] = hf(v);   // (the FP32 normalized value is not stored: nothing reads it)
 }
-#if 1  // 2026-12-11 port: bitwise-parity warp4 GDN out+norm compiles for HIP too
+#if !defined(__HIPCC__)
 // 1 warp per (token, head) row, 4 warps (4 consecutive heads) per 128-thread block: zero __syncthreads(), zero SMEM,
 // 4x fewer blocks, 4x ILP, identical 32-lane warp_sum quarters + left-to-right sum order (bitwise parity with gdn_out_norm_kernel).
 __global__ void __launch_bounds__(S) gdn_out_norm_warp4_kernel(const float* __restrict__ z, const float* __restrict__ gamma,
@@ -3611,14 +3611,7 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
 }
 bool pf_fuse_combine_write_on() {
 #if defined(__HIPCC__)
-    static const int hip_env = [] {
-        const char* v = std::getenv("STRATA_PF_FUSE_COMBINE_WRITE");
-        return v && v[0] ? (v[0] != '0' ? 1 : 0) : -1;
-    }();
-    // 2026-12-11: on by default for HIP.  Measured at 188K: PP 3,653 -> 3,777 (+3.4%), and the
-    // 16-token greedy continuation is bit-identical to the four-blocks-per-token path
-    // (sha256 78195cf3...).  STRATA_PF_FUSE_COMBINE_WRITE=0 gives the old path back.
-    return hip_env != 0;   // 2026-12-11: A/B only; the +3.4% reading did not reproduce, keep it off
+    return false;
 #else
     static const int env = [] {
         const char* v = std::getenv("STRATA_PF_FUSE_COMBINE_WRITE");
@@ -3631,19 +3624,7 @@ void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_l
                       float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo, int64_t ldx, bool f16img) {
     if (T <= 0) return;
     const int64_t eff_ldx = ldx ? ldx : D;
-    {   // 2026-12-11 (temporary): why the one-block-per-token write is taken or not
-        static const bool hc_dbg = std::getenv("STRATA_HC_DBG") != nullptr;
-        if (hc_dbg) {
-            std::fprintf(stderr, "[hc-dbg] T=%lld ldx=%lld ldxOK=%d p15=%d xn16ok=%d xnlo=%d on=%d alignR=%llu alignBo=%llu alignW=%llu\n",
-                         (long long) T, (long long) eff_ldx, (int) ((eff_ldx & 3) == 0),
-                         (int) ((((uintptr_t) R | (uintptr_t) bo | (uintptr_t) w_norm_next) & 15u) == 0),
-                         (int) ((((uintptr_t) xn16) & 7u) == 0), (int) (xn16_lo != nullptr),
-                         (int) pf_fuse_combine_write_on(),
-                         (unsigned long long) ((uintptr_t) R & 15u), (unsigned long long) ((uintptr_t) bo & 15u),
-                         (unsigned long long) ((uintptr_t) w_norm_next & 15u));
-        }
-    }
-#if 1  // 2026-12-11 port
+#if !defined(__HIPCC__)
     if constexpr ((N & 3) == 0) {
         if (pf_fuse_combine_write_on() && T >= 64 && (eff_ldx & 3) == 0 &&
             (((uintptr_t) R | (uintptr_t) bo | (uintptr_t) w_norm_next) & 15u) == 0 &&
@@ -4019,7 +4000,7 @@ static void gdn_recurrence_impl(int variant, float* state, const float* h, const
             gdn_rec_cols_kernel<<<HV * NCB, dim3(CB, RG), 0, (cudaStream_t) stream>>>(state, h, gate, beta, y, T);
 #endif
         if (with_out && !normed_any) {
-#if 1  // 2026-12-11 port
+#if !defined(__HIPCC__)
             if (gdn_norm_warp_ok())
                 gdn_out_norm_warp4_kernel<<<dim3((unsigned) T, HV / 4), S, 0, (cudaStream_t) stream>>>(z, gamma, eps, y, y16, ld16);
             else

@@ -2742,6 +2742,18 @@ constexpr int PA_KL = 8;
 #define PA_ROW(i, half) ((half) * 8 + (i))
 #endif
 typedef _Float16 wh8 __attribute__((ext_vector_type(PA_KL)));
+// 2026-12-12 I8 WMMA groundwork: gfx12 IU8 matrix core, int8 operands straight from the codes the KV pool
+// already holds (K is int8 in shared for KV_MODE 3, and cd.kx[nt][kk] is exactly 2 int32 = 8 int8 per lane).
+// Layout and signedness verified by tools/iu8_wmma_probe.cu (256/256 on gfx1201).  gfx11 has no IU8 builtin,
+// so the type and the wrapper only exist on gfx12 and nothing calls them yet.
+#if STRATA_PA_WMMA && !STRATA_PA_GFX11
+typedef int pa_i8v2 __attribute__((ext_vector_type(2)));
+typedef int pa_i8v8 __attribute__((ext_vector_type(8)));
+__device__ __forceinline__ pa_i8v8 wmma_i8(pa_i8v2 a, pa_i8v2 b, pa_i8v8 c) {
+    return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a, true, b, c, false);
+}
+#endif
+
 typedef float wf8 __attribute__((ext_vector_type(8)));
 constexpr int WCH = 32;          // cells per chunk (two 16-cell tiles)
 constexpr int WVS = 80;          // staged V row stride in bytes (64 codes, 16-byte aligned, banks spread)

@@ -3038,12 +3038,6 @@ bool Prefill::carve(size_t T, void* alloc) {
         const bool fz = fused_layout(T, m.src != nullptr);
         m.fused_bufs = fz;
         const MoeBufs mb = moe_bufs(T, m.g->n_expert, fz, m.tail_req);
-        // 2026-12-11: queries per scoring sweep (default 256).  A larger batch reads the key pool
-        // fewer times per prompt; the phase measures as key-traffic bound.  STRATA_SELECT_BATCH is the A/B.
-        if (const char* sb_env = std::getenv("STRATA_SELECT_BATCH")) {
-            const long long sb_v = std::atoll(sb_env);
-            if (sb_v >= 64 && sb_v <= 4096) m.sel_batch = sb_v;
-        }
         const uint64_t region = std::max({gdn_set_bytes(T), qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch,
                                                                            m.attn_batch, s), moe_set_bytes(T, m.g->n_expert, fz, m.tail_req),
                                            hcr ? hc_set_bytes(T, m.f16_io) : (uint64_t) 0});

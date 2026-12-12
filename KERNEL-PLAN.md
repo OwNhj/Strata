@@ -1159,3 +1159,29 @@ errors. Reverted with git checkout, rebuilt clean (0 errors), service healthy.
 No new measurement this round. What the goal needs next is a decision, not another probe: the three
 falsified hypotheses (LDS occupancy, matrix work, dequant arithmetic) all point the same way - the phase
 is memory-latency bound and its traffic is already minimal for the chosen KV format.
+
+## 2026-12-12: back to mainline, starting I8 WMMA on the attention QK
+
+engine/ is reset to 6f106e29f (the three experimental files reverted; KERNEL-PLAN.md kept).
+Rebuilt clean. No server.py changes exist in this branch.
+
+## What the I8 WMMA change looks like, from the actual code
+
+gfx12 constants: PA_KL = 8, PA_KOFF(half) = half*8, PA_ROW(i,half) = half*8+i, wh8 = 8 halves.
+The QK loop (qsa_prompt_attn.cu, chunk lambda) is:
+  for kk in 0..3:  b = i8_to_h(cd.kx[nt][kk]);  s = wmma_f16(qh[kk], b, s);  if SPLIT s = wmma_f16(ql[kk], b, s);
+
+Three facts that make IU8 a drop-in on the K side:
+1. cd.kx[nt][kk] is uint32_t[PA_KL/4] = 2 uint32 = 8 int8 per lane - exactly a pa_i8v2, no repacking needed;
+2. i8_to_h exists only because the fp16 MMA wants halves; IU8 consumes the codes directly, so those
+   8 cvt instructions per (nt, kk) disappear;
+3. the accumulator pa_i8v8 (8 int32/lane) has the same D[g*8+i][l] layout as the fp32 wf8 (probe-verified).
+
+What still has to change for a real run:
+- stage Q as int8 with one scale per tile row, and a second part (q8h + q8l/128) to keep the FP32-level accuracy
+  the current hi+lo fp16 pair gives - two IU8 MMAs per step, the same count as today;
+- convert the int32 tile to float with qs[row] * ksc[nt] before it lands in S.part (today: s[i] * cd.ksc[nt]).
+
+Groundwork committed: pa_i8v2 / pa_i8v8 / wmma_i8 next to wmma_f16, gfx12-only, nothing calls them yet,
+
+and the tree builds clean.
