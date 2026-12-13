@@ -767,12 +767,15 @@ i8_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restr
                     const i8v8 c1 = i8_wmma_iu8(ca1, *(const i8v2*) (pb + 4), i8v8{0,0,0,0,0,0,0,0});
                     const uint4 rcw = *(const uint4*) (Rb + (r0 + ll) * I8_RS + blk * 4);
                     const float base = __uint_as_float(rcw.z), mn = __uint_as_float(rcw.w);
+                    float bs[8];   // base * the entry scale: one multiply per entry per block instead of two
+#pragma unroll
+                    for (int i2 = 0; i2 < 8; ++i2) bs[i2] = base * cdb[i2];
 #pragma unroll
                     for (int i2 = 0; i2 < 8; ++i2) {
                         const int ae = e0 + gg * 8 + i2;
                         if (gg * 8 >= nv) continue;   // the SIMT path works in 8-entry slices: same granularity here
                         const int t32 = __mul24((int) c1[i2], (int) rcw.y) + __mul24((int) c0[i2], (int) rcw.x);
-                        float v = (float) t32 * (base * cdb[i2]);
+                        float v = (float) t32 * bs[i2];
                         if constexpr (i8_min_type(T)) v = fmaf(mn, csb[i2], v);
                         u8acc[t][i2] += v;
                     }

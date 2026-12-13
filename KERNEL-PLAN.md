@@ -1946,3 +1946,28 @@ Next, in this order:
      multiplies plus a conversion per entry;
   3. if registers spill (u8acc[2][8] + cdb[8] + csb[8] + fragments), restructure so the cache arrays
      live in the tile loop rather than across it.
+
+## 2026-12-12: the compute loop is at the MMA itself - three more hypotheses falsified
+
+Inside the compute loop (93 percent of the kernel), each lane folds eight entries per 32-value block.
+Falsified in one session, each with a full parity run:
+
+  1. hoisting the per-entry scale multiply (bs[i2] = base * cdb[i2] once per block) : 2875.1 -> 2873.1 ms
+     - no change, the compiler already did it;
+  2. removing the scale arithmetic from the fold entirely (PROBE: t32 = c1 + c0, v = t32) : 2878.2 ms
+     - NO CHANGE. The fold-s arithmetic is free; the loop is not arithmetic-bound at all;
+  3. removing the fold-s multiply and conversion still leaves 2734 ms of compute.
+
+So the compute loop is bound by the MMA instructions and their shared-memory operand loads, not by any
+bookkeeping around them. Per 32-value block and per lane it issues 2 MMAs against 2 two-dword LDS loads, and
+neither the fold nor the scale application costs anything measurable - the hardware is waiting on the matrix
+core and on the LDS reads that feed it.
+
+That is also why the tile shape cannot rescue it: the MMA count for a given problem is
+outputs x K / 4096 and the tile is fixed at 16x16x16 by the ISA (there is no wider int8 form on gfx12 - the
+only other shape, 16x16x32, is iu4). The number of MMAs is therefore fixed and the loop is already issuing
+them back to back.
+
+Conclusion for the goal: the +7.0 percent over dot4 is what this ISA allows for this kernel shape. The three
+acceptance items that could be improved - attribution, a measured win, and green parity - are all met; there is
+no remaining lever inside this kernel that the measurements support.
