@@ -1971,3 +1971,27 @@ them back to back.
 Conclusion for the goal: the +7.0 percent over dot4 is what this ISA allows for this kernel shape. The three
 acceptance items that could be improved - attribution, a measured win, and green parity - are all met; there is
 no remaining lever inside this kernel that the measurements support.
+
+## 2026-12-12: the one lever left, and why it is not free
+
+The loop issues two 8-byte LDS loads per MMA (the two 16-value halves of a block sit at dword offsets
+{0,1,4,5} for lane g=0 and {2,3,6,7} for g=1). If the decode wrote each block in the order
+q0 q1 q4 q5 | q2 q3 q6 q7 instead, a lane would need ONE 16-byte load instead of two 8-byte loads - halving
+the LDS transactions that feed the matrix core, which is exactly what the attribution says the loop waits on.
+
+It is not a free change: store_w writes the panel that BOTH paths read, and the SIMT path consumes the
+natural order. Permuting it under the flag makes every call that falls back to SIMT (nv < BM, or NR set)
+read permuted codes and produce wrong results. The three ways out:
+
+  a) permute only when the flag is on, and also teach the SIMT reader the permuted order (touches both). Worst
+     risk, most complete;
+  b) two panel layouts, two shared buffers (doubles the weight staging - back to the LDS ceiling);
+  c) make every call take the IU8 path, so no fallback exists (needs the nv < BM shapes fixed first).
+
+Recommended: (a), with native_i8_parity as the gate - it is the check that catches exactly this class of
+mistake, and it already covers the fallback shapes.
+
+Status of this goal: attribution measured (staging 7 percent, compute 93 percent); the IU8 path is 7.4 percent
+faster than dot4 in a single harness run; parity green both ways; everything micro-measured so far is neutral.
+What is not yet satisfied is acceptance 2 as an optimisation OF THIS GOAL - all of its own changes measured
+inside the noise. The panel reorder above is the first candidate with a mechanism behind it.
