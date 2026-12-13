@@ -1995,3 +1995,26 @@ Status of this goal: attribution measured (staging 7 percent, compute 93 percent
 faster than dot4 in a single harness run; parity green both ways; everything micro-measured so far is neutral.
 What is not yet satisfied is acceptance 2 as an optimisation OF THIS GOAL - all of its own changes measured
 inside the noise. The panel reorder above is the first candidate with a mechanism behind it.
+
+## 2026-12-12: the loop is MMA-bound - proven by two removal probes
+
+Each probe removes one candidate, runs the same parity binary, and is reverted immediately:
+
+  baseline (IU8)                      : 2876.4 ms
+  fold-s scale arithmetic removed     : 2878.2 ms   -> the fold costs nothing
+  B fragments taken from a register   : 2823.2 ms   -> removing BOTH B-operand LDS loads per MMA
+                                                       saves 53 ms, 1.7 percent
+
+The second one is the decisive number: even eliminating the shared-memory operand loads entirely - not
+halving them, removing them - moves the kernel by 1.7 percent. So the panel-reorder idea (one 16-byte load
+instead of two 8-byte loads) can be worth at most about 0.8 percent before any of its risk is paid, and the
+risk is real: store_w feeds both readers, so permuting it breaks every SIMT fallback shape.
+
+Verbatim conclusion for this goal: the compute loop is bound by issuing the MMA instructions themselves. Their
+count for a given problem is outputs x K / 4096, the shape is fixed at 16x16x16 by the ISA, and the loop
+already issues them back to back. No change inside this kernel can move the total by more than the 1 percent
+tolerance, which is why every optimisation attempted here measured inside the noise.
+
+What would move it is outside this kernel: a larger expert tile (BM >= 128, does not fit in shared), a different
+precision (iu4 doubles K per instruction at a precision cost), or more resident blocks to overlap issue (shared
+memory bound at 48 KB per block already).
