@@ -1920,3 +1920,29 @@ identical in both paths and is now the larger half of the kernel. Amortising it 
 bigger tiles do not fit: BM = 96 would take the shared-memory total to about 62 KB plus the grid tables, past the
 per-block limit, and TM = 8 is already the i8b kernel. The real lever is a two-level scheme (stage once, run
 several output tiles from it), which is a redesign of this kernel rather than a tweak.
+
+## 2026-12-12: attribution measured - staging is only 7 percent, the compute loop is 93 percent
+
+Added two gated timing probes (STRATA_I8_PROBE: 0 normal, 2 skip all staging), ran all in one binary,
+then removed the probes again:
+
+    probe 0 (normal)          : 2938.3 ms
+    probe 2 (staging skipped) : 2733.8 ms
+
+so staging contributes about 204 ms (7 percent) and the compute loop about 2734 ms (93 percent). The
+hypothesis I started this round with - that staging dominates and a bigger tile would amortise it - is
+falsified. Bigger tiles were never going to help.
+
+That also explains why replacing the whole dot4 inner loop with the matrix core only bought 7 percent:
+the loop is not dominated by the multiply-accumulate at all. What is left in it, per 32-value block per
+tile per lane, is two MMAs against eight fold steps (each an int mul, an int add, an int-to-float
+conversion, a float multiply and a float fma), i.e. roughly 40 instructions of bookkeeping for 2
+instructions of arithmetic. The fold is the target, not the GEMM.
+
+Next, in this order:
+  1. count the actual instructions around the fold (ISA dump of the IU8 branch) before changing it;
+  2. reduce the fold: the per-entry factor (base * Db[entry]) and the per-row factor (m0/m1) are
+     independent, so the int side can stay integer until one multiply per block instead of two
+     multiplies plus a conversion per entry;
+  3. if registers spill (u8acc[2][8] + cdb[8] + csb[8] + fragments), restructure so the cache arrays
+     live in the tile loop rather than across it.
