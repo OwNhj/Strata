@@ -3946,6 +3946,12 @@ bool q6k_hip_requested() {
         return (v != nullptr && v[0] != '\0') ? (v[0] == '1' ? 1 : 0) : -1;
     }();
     if (env >= 0) return env == 1;
+#if defined(__HIPCC__)
+    // gfx12 (RDNA4), 2026-12-13: the K-quant down instances are on (kq_on) and n_ff is a whole number of 256-value
+    // super-blocks - the Qwen4 UD-Q5_K_XL shape - so the Q6_K gate/up layers take the fused kernel too instead of the
+    // int8 dp4a ones.  STRATA_PF_FUSED_Q6K=0 turns it off; =1 keeps it on anywhere.
+    if (D_ROWS_K % 256 == 0 && dev_info().w12 && kq_on()) return true;
+#endif
     return strata::core::rdna23_rx7900xt() && !strata::core::rdna23_exact();
 }
 #endif
@@ -4334,7 +4340,10 @@ bool native_supported(int gu_type, int d_type) {
     if (gu_type == T_Q6_K) {
         const DevInfo& d = dev_info();
         const bool arch_ok = d.w12 || (d.g11_wmma && strata::core::rdna23_rx7900xt());
-        const bool d_ok = d_type == T_Q8_0 || (d.g11_wmma && !d.w12 && D_ROWS_K % 256 == 0 && d_type == T_Q6_K);
+        // (2026-12-13) gfx12 too: the Q6_K down instance is the one the Q5_K gate/up layers already run through every
+        // prompt, so a Q6_K gate/up takes it whenever n_ff is a whole number of 256-value super-blocks (kKqDownGeo)
+        const bool d_ok = d_type == T_Q8_0 ||
+                          (((d.w12 || (d.g11_wmma && !d.w12)) && D_ROWS_K % 256 == 0) && d_type == T_Q6_K);
         const bool halo_q6 = d.g1151 && strata::core::halo_q4_fast() &&
                              (d_type == T_Q8_0 || (d_type == T_Q6_K && D_ROWS_K % 256 == 0));
         return d.ok && ((d_ok && arch_ok && q6k_hip_requested()) || halo_q6);
