@@ -210,6 +210,8 @@ void group_bounds(const int32_t*, int, void*, void*) {}
 void experts(const Batch&, int, int64_t, const void*, const void*, const int32_t*, void*, float*, void*) {}
 bool native_supported(int, int) { return false; }
 void quantize_act_native(const float*, int64_t, int64_t, void*, void*) {}
+void quantize_act_native_iu4(const float*, int64_t, int64_t, void*, void*) {}
+bool q4f_iu4() { return false; }
 void experts_native(const Batch&, const NativeGeom&, int, int64_t, const void*, const void*, const int32_t*, void*,
                     float*, void*) {}
 bool native_wide() { return false; }
@@ -6379,7 +6381,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         else if (fused_nat && had_gu) {   // (a folded trellis gate/up: its input rotated, as the MMQ path's xsrc = m.Xr)
                             strata::kernels::hadamard_rows(m.mixed, m.Xr, T, N, had_block, had_sx, m.cs);
                             fused::quantize_act_native(m.Xr, T, N, m.Xq, m.cs);
-                        } else if (fused_nat) fused::quantize_act_native(m.mixed, T, N, m.Xq, m.cs);
+                        } else if (fused_nat) {
+                            if (lay.fmt[(size_t) l].gu_type == 44 && fused::q4f_iu4()) fused::quantize_act_native_iu4(m.mixed, T, N, m.Xq, m.cs);
+                            else fused::quantize_act_native(m.mixed, T, N, m.Xq, m.cs);
+                        }
                         else fused::quantize_act(m.mixed, T, N, m.Xq, m.cs);
                         // (a folded trellis down: H rotated inside experts_native; off again after the layer's launches)
                         if (fused_nat && had_d) fused::set_down_rotation(true, had_sh);
@@ -6392,11 +6397,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // An expert the routing did not pick has no tiles; its ring slot is given back with its batch.
                         const size_t per = (size_t) std::max(1, m.ring / 3);
 #ifdef STRATA_WITH_LOOP
-                        size_t k = seq_start[sidx];
-                        const size_t kend = seq_start[sidx + 1];
+                        size_t k = stream_all ? seq_start[sidx] : 0;
+                        const size_t kend = stream_all ? seq_start[sidx + 1] : 0;
 #else
-                        size_t k = seq_start[(size_t) l];
-                        const size_t kend = seq_start[(size_t) l + 1];
+                        size_t k = stream_all ? seq_start[(size_t) l] : 0;
+                        const size_t kend = stream_all ? seq_start[(size_t) l + 1] : 0;
 #endif
                         // STRATA_PF_BATCH=N (opt-in): experts per launch (the same rows, so the same bits; a launch is one
                         // persistent grid, so fewer launches leave fewer grid tails) - at most kMaxBatch, or up to
@@ -7193,6 +7198,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         constexpr int kTypeNvfp4Staged = (int) strata::quant::Type::NVFP4;
                         const bool fz_fp4 = fz_staged && mmq_gt == kTypeNvfp4Staged && mmq_dt == kTypeNvfp4Staged && fp4_tc::wanted();
                         if (fz_staged) {
+                            { static int dbg = 0; if (dbg++ == 0) std::fprintf(stderr, "Q4F_PATH fz_staged layer=%zu gu=%d\n", (size_t) l, (int) lay.fmt[(size_t) l].gu_type); }
                             fz_staged_l = true;
                             if (!use_mmq) {   // a fused-only layer (the class default, or STRATA_PF_STAGED_FO=1): said once
 #if !defined(STRATA_PF_OWN_ONLY)   // a build without MMQ says it in its start-up line (own_only_line.hpp)
@@ -7205,6 +7211,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #endif
                             }
                             if (fz_fp4) fp4_tc::quantize_act(m.mixed, T, N, m.Xq, m.cs);
+                            else if (lay.fmt[(size_t) l].gu_type == 44 && fused::q4f_iu4()) fused::quantize_act_native_iu4(m.mixed, T, N, m.Xq, m.cs);
                             else fused::quantize_act_native(m.mixed, T, N, m.Xq, m.cs);
                         }
                         if (i8_l) {   // the layer's T tokens as q8_1 rows, once (the grouped kernels' activations)
@@ -9938,6 +9945,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             constexpr int kTypeNvfp4Lm = (int) strata::quant::Type::NVFP4;
             lm_fp4 = !f.had_gu && !f.had_d && f.gu_type == kTypeNvfp4Lm && f.d_type == kTypeNvfp4Lm && fp4_tc::wanted();
             if (lm_fp4) fp4_tc::quantize_act(lb.mixed, Sn, N, lb.xa, cs);
+            else if (f.gu_type == 44 && fused::q4f_iu4()) fused::quantize_act_native_iu4(lb.mixed, Sn, N, lb.xa, cs);
             else fused::quantize_act_native(lb.mixed, Sn, N, lb.xa, cs);
         }
         mmq::GatherGroup gg;

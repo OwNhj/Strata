@@ -118,6 +118,8 @@ inline const char* gguf_type_name(uint32_t t) {
         return "Q2_0";
     case 43:
         return "F8_E4M3";
+    case 44:
+        return "Q4F";
     // Agention's llama.cpp fork: the APR trellis expert types (docs/GYRO.md)
     case 143:
         return "PTQ1_0";
@@ -150,6 +152,10 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
     case 30:
         elems = 1;
         bytes = 2;
+        return true;
+    case 44:   // Q4F: 256 values, 160 bytes (146 data + 14 pad, qs first)
+        elems = 256;
+        bytes = 160;
         return true;
     case 2:
         elems = 32;

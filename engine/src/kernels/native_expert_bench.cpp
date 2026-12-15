@@ -60,7 +60,18 @@ int main(int argc, char** argv) {
     const int iters = argc > 7 ? std::atoi(argv[7]) : 200;
     const int NTOK = 8;
     if (T < 1 || T > NTOK || G < 1) { std::fprintf(stderr, "tokens 1..8, groups >= 1\n"); return 2; }
-    const int64_t H = 2560, FF_FULL = 640, FF = FF_FULL;   // Flash-Next's expert geometry
+    int64_t H = 2560, FF_FULL = 640, FF = FF_FULL;   // Flash-Next's expert geometry, unless the shard says otherwise
+    {   // the shard's own geometry: dim 0 of the gate tensor is the row, dim 1 the rows per expert
+        const int64_t l0 = layers.empty() ? 0 : layers[0];
+        const std::string gname = "blk." + std::to_string(l0) + ".ffn_gate_exps.weight";
+        for (const auto& ti : gguf.tensors())
+            if (ti.name == gname && ti.shape.size() >= 2) {
+                H = (int64_t) ti.shape[0];
+                FF_FULL = (int64_t) ti.shape[1];
+                FF = FF_FULL;
+            }
+        std::printf("bench geometry: n_embd %lld n_ff %lld (from %s)\n", (long long) H, (long long) FF, gname.c_str());
+    }
     int failures = 0;
     cudaStream_t s;
     cudaStreamCreate(&s);

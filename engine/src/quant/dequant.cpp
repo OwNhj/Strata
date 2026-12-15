@@ -7,6 +7,7 @@
 #include "internal.hpp"
 
 #include <cassert>
+#include <cmath>
 
 #include "strata/quant/dequant.hpp"
 
@@ -660,6 +661,32 @@ bool can_dequant(Type t) noexcept {
     }
 }
 
+// Q4F: w = d * (sc[q] * q + mn[q]), E4M3 inner scale/min per 32 values.
+static inline float q4f_e4m3_to_fp32(uint8_t c) {
+    const float sign = (c & 0x80) ? -1.0f : 1.0f;
+    const int e = (c >> 3) & 0x0F, m = c & 0x07;
+    if (e == 0) return sign * (m / 8.0f) * (1.0f/64.0f);
+    return sign * (1.0f + m/8.0f) * std::ldexp(1.0f, e - 7);
+}
+
+void dequant_q4f(const block_q4f* STRATA_RESTRICT x, float* STRATA_RESTRICT y, int64_t k) {
+    assert(k % QK_Q4F == 0);
+    const int64_t nb = k / QK_Q4F;
+    for (int64_t i = 0; i < nb; i++) {
+        const float d = fp16_to_fp32(x[i].d);
+        for (int sb = 0; sb < QK_Q4F/32; ++sb) {
+            const float s = q4f_e4m3_to_fp32(x[i].sc[sb]) * d;
+            const float m = q4f_e4m3_to_fp32(x[i].mn[sb]) * d;
+            const uint8_t* qs = x[i].qs + sb*16;
+            for (int j = 0; j < 16; ++j) {
+                y[2*j    ] = s * (qs[j] & 0x0F) + m;
+                y[2*j + 1] = s * (qs[j] >>   4) + m;
+            }
+            y += 32;
+        }
+    }
+}
+
 bool dequant_row(Type t, const void* src, float* dst, int64_t n) {
     switch (t) {
     case Type::Q2_0: dequant_q2_0((const block_q2_0*) src, dst, n); return true;
@@ -675,6 +702,7 @@ bool dequant_row(Type t, const void* src, float* dst, int64_t n) {
     case Type::Q4_K: dequant_q4_K((const block_q4_K*) src, dst, n); return true;
     case Type::Q5_K: dequant_q5_K((const block_q5_K*) src, dst, n); return true;
     case Type::Q6_K: dequant_q6_K((const block_q6_K*) src, dst, n); return true;
+    case Type::Q4F: dequant_q4f((const block_q4f*) src, dst, n); return true;
     case Type::IQ2_XXS: dequant_iq2_xxs((const block_iq2_xxs*) src, dst, n); return true;
     case Type::IQ2_XS: dequant_iq2_xs((const block_iq2_xs*) src, dst, n); return true;
     case Type::IQ2_S: dequant_iq2_s((const block_iq2_s*) src, dst, n); return true;

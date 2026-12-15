@@ -1936,6 +1936,31 @@ void quantize_row_q6_K_ref(const float * GGML_RESTRICT x, block_q6_K * GGML_REST
     }
 }
 
+static inline float ggml_q4f_e4m3(uint8_t c) {
+    const float sign = (c & 0x80) ? -1.0f : 1.0f;
+    const int e = (c >> 3) & 0x0F, m = c & 0x07;
+    if (e == 0) return sign * (m / 8.0f) * (1.0f/64.0f);
+    return sign * (1.0f + m/8.0f) * ldexpf(1.0f, e - 7);
+}
+
+void dequantize_row_q4f(const block_q4f * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_Q4F == 0);
+    const int64_t nb = k / QK_Q4F;
+    for (int64_t i = 0; i < nb; i++) {
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+        for (int sb = 0; sb < QK_Q4F/32; ++sb) {
+            const float s = ggml_q4f_e4m3(x[i].sc[sb]) * d;
+            const float m = ggml_q4f_e4m3(x[i].mn[sb]) * d;
+            const uint8_t * qs = x[i].qs + sb*16;
+            for (int j = 0; j < 16; ++j) {
+                y[2*j    ] = s * (qs[j] & 0x0F) + m;
+                y[2*j + 1] = s * (qs[j] >>   4) + m;
+            }
+            y += 32;
+        }
+    }
+}
+
 void dequantize_row_q6_K(const block_q6_K * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
     assert(k % QK_K == 0);
     const int64_t nb = k / QK_K;

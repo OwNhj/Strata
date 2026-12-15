@@ -3624,7 +3624,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             // native_quantize_q8_1 write the same bytes)
             qdedup = g_qdedup() && !sh_fork && strata::kernels::cpu::expert_layout().native;
 #endif
-            if (qdedup && !q8_ffn) quantize_q8_1_rows(xm, n, N, nat_xq_ + (size_t) tb * (N / 32) * 36, cs);
+            // Q4F: the grouped kernels (native_gu_multi_kernel<44>) read a plain block_q8_1 image, so it is always
+            // written for such a layer even when the fused kernels own the q8_ffn buffer
+            const bool q4f_layer = strata::kernels::cpu::expert_layout().native &&
+                                   (size_t) l < strata::kernels::cpu::expert_layout().fmt.size() &&
+                                   strata::kernels::cpu::expert_layout().fmt[(size_t) l].gu_type == 44;
+            if ((qdedup && !q8_ffn) || q4f_layer) quantize_q8_1_rows(xm, n, N, nat_xq_ + (size_t) tb * (N / 32) * 36, cs);
             // Wide-64 (T>=9) zero-copy Q8_1 reuse: when gr_read_group(1) already wrote nat_xq_ on cs before ev_fork_
             // and this layer has no Hadamard rotation (f.had_gu == false), nat_xq_ is read-only for the entire layer
             // on both sh_stream and cs (eliminates 40 redundant native_quantize_q8_1 launches per verify step!).
@@ -4368,6 +4373,17 @@ bool Verifier::capture(int T, std::string& err) {
     // (copy_i32_from_mapped: "invalid argument" on sm_70 / sm_75) reads it and ends the engine as if that launch had failed
     (void) strata::core::take_pending_cuda_error("the verify window's capture");
 #endif
+    {   // STRATA_NO_WIN_GRAPH=1: run the window eagerly (no graph capture) so the host-side path stays observable
+        static const bool no_graph = std::getenv("STRATA_NO_WIN_GRAPH") != nullptr;
+        if (no_graph) {
+            std::string rerr2;
+            tree_rec_ = is_tree;
+            const bool ok2 = record_window(T, cs_, rerr2);
+            tree_rec_ = false;
+            if (!ok2) { err = rerr2; return false; }
+            return true;
+        }
+    }
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         err = "verify: begin capture failed";
         return false;

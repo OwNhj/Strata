@@ -36,6 +36,10 @@ bool gfx12_iq2s_default();
 
 /// x [rows][cols] FP32 -> `xa` (act_bytes(rows, cols)): int8 per 32 values in natural order, the native kernels' form.
 void quantize_act_native(const float* x, int64_t rows, int64_t cols, void* xa, void* stream);
+/// Q4F's int4 form of the same layout (quant_act_nat_iu4_kernel): signed int4 codes, the iu4 WMMA's activations.
+void quantize_act_native_iu4(const float* x, int64_t rows, int64_t cols, void* xa, void* stream);
+/// Actually runs the iu4 WMMA path in native_w11_kernel<T_Q4F,GU>.  Configures the activation layout to match.
+bool q4f_iu4();
 
 /// experts() for native blobs: b.blob[e - e0] is the native blob of expert e (gate at 0, up at g.up_off, down at
 /// g.down_off; 2-byte aligned).  `xa` from quantize_act_native; H in `ha` (act_bytes(n, n_ff)); down into `dm` at the

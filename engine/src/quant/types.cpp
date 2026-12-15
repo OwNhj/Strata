@@ -23,6 +23,7 @@ const TypeInfo kTable[] = {
     {Type::Q4_K,    "q4_K",    QK_K, sizeof(block_q4_K),       kQ8K,          true,  false},
     {Type::Q5_K,    "q5_K",    QK_K, sizeof(block_q5_K),       kQ8K,          true,  false},
     {Type::Q6_K,    "q6_K",    QK_K, sizeof(block_q6_K),       kQ8K,          true,  false},
+    {Type::Q4F,     "q4f",     QK_Q4F, sizeof(block_q4f),      kQ8K,          true,  false},
     {Type::Q8_K,    "q8_K",    QK_K, sizeof(block_q8_K),       kQ8K,          false, true},
     {Type::IQ2_XXS, "iq2_xxs", QK_K, sizeof(block_iq2_xxs),    kQ8K,          true,  false},
     {Type::IQ2_XS,  "iq2_xs",  QK_K, sizeof(block_iq2_xs),     kQ8K,          true,  false},

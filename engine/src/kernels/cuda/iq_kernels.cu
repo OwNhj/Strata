@@ -42,6 +42,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <execinfo.h>
 #include <utility>
 #include <cstdlib>
 #include <cstring>
@@ -49,6 +50,8 @@
 #include <mutex>
 #include <tuple>
 #include <type_traits>
+
+
 
 namespace strata::kernels {
 namespace {
@@ -973,6 +976,9 @@ STRATA_TQP_FMT(149)
 #define STRATA_D_FMTS(X) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(7) X(6) X(10) X(11) X(12) X(2) X(3) X(8) X(13) X(40) X(144) X(146) X(147) X(148) X(149)
 #endif
 #define STRATA_MMVQ_FMTS(X) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(7) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(146) X(147) X(148) X(149)
+__device__ float vec_dot_q4f_q8_1(const void* v, const block_q8_1* y, int kbx, int iqs);   // defined after Split<44>
+template<> struct Fmt<44> { static constexpr int qk = 256, ipb = 8, step = 1;     // Q4F: one 32-value sub-block a call
+    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q4f_q8_1(v, y, kbx, iqs); } };
 template<> struct Fmt<40> { static constexpr int qk = 64, ipb = 2, step = 4;     // NVFP4: 2 calls of 32 values
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_nvfp4_q8_1(v, y, kbx, iqs); } };
 
@@ -1631,6 +1637,59 @@ template<> inline constexpr bool kSplit<8> = true;
 template<> struct Split<12> : SplitK<12> {};
 template<> struct Split<13> : SplitK<13> {};
 template<> struct Split<8> : SplitK<8> {};
+// Q4F: 32-value blocks, asymmetric int4 (codes 0..15), signed-E4M3 scale/min per 32 values,
+// w = d * (sc*q + mn).  Same shape as Q4_K: one dp4a chain for the codes and one for the sums.
+__device__ __forceinline__ float q4f_e4m3i(uint32_t c) {
+    // exact E4M3 decode without exp2f: normal (e>0) is a float with exponent field e+120 and mantissa m<<20;
+    // subnormal (e==0) is m*2^-9. Bit-identical to the exp2f form for all 256 codes.
+    const uint32_t mag = c & 0x7Fu;
+    const float v = mag >= 8u ? __uint_as_float(((mag >> 3) + 120u) << 23 | ((mag & 7u) << 20))
+                              : (float) mag * (1.0f / 512.0f);
+    return (c & 0x80u) ? -v : v;
+}
+__device__ __forceinline__ int q4f_nib4(uint32_t x) {   // 4 nibbles -> 4 int8 bytes (6 ops, same as the mask form)
+    x = (x | (x << 8)) & 0x00FF00FFu;
+    x = (x | (x << 4)) & 0x0F0F0F0Fu;
+    return (int) x;
+}
+template<> inline constexpr bool kSplit<44> = true;
+template<> struct Split<44> {
+    struct W { int q[8]; float s, m; };
+    template<bool STAGE_GRID = false>
+    __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ = nullptr) {
+        const block_q4f* b = (const block_q4f*) vbq + kbx;
+        const uint8_t* qs = b->qs + 16 * iqs;   // 160-byte blocks: qs is at offset 0, 16-byte aligned
+        const uint4 q = *reinterpret_cast<const uint4*>(qs);
+        uint32_t v[4] = { q.x, q.y, q.z, q.w };
+        W r;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            r.q[2*k    ] = q4f_nib4(v[k] & 0xFFFFu);
+            r.q[2*k + 1] = q4f_nib4(v[k] >> 16);
+        }
+        const float d = __half2float(b->d);
+        r.s =  d * q4f_e4m3i(b->sc[iqs]);
+        r.m =  d * q4f_e4m3i(b->mn[iqs]);
+        return r;
+    }
+    __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
+        const int* u = (const int*) bq8_1[iqs].qs;
+        int sumi = 0, sumu = 0;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            sumi = ggml_cuda_dp4a(r.q[k], u[k], sumi);
+            sumu = ggml_cuda_dp4a(0x01010101, u[k], sumu);
+        }
+        const float d8 = __low2float(bq8_1[iqs].ds);
+        const float out = d8 * (r.s * (float) sumi + r.m * (float) sumu);
+        return out;
+    }
+};
+__device__ float vec_dot_q4f_q8_1(const void* v, const block_q8_1* y, int kbx, int iqs) {
+    const typename Split<44>::W r = Split<44>::load(v, kbx, iqs);
+    const float out = Split<44>::apply(r, y, iqs);
+    return out;
+}
 template<> inline constexpr bool kSplit<10> = true;
 template<> struct Split<10> {   // Q2_K: exact same operations & order as vec_dot_q2_K_q8_1
     struct W { int q[8]; int s0, s1, m0, m1; half2 dm; };
@@ -2665,6 +2724,7 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
                                                                 const int32_t* __restrict__ ent_dst,
                                                                 const block_q8_1* __restrict__ hq, NativeExpertLayout L,
                                                                 float* __restrict__ out) {
+
     const int ng = *n_groups;
     if (blockIdx.y >= ng) return;
     STRATA_SHARED_ALIGN16_U32(s_grid_buf, IqGridWords<TD, STAGE_TQ>::value);   // the trellis codebook on a cc 6.0 card, else 4 unused words
@@ -4766,7 +4826,7 @@ bool expdec_gu(const NativeExpertLayout& L, int64_t gy, int64_t cap_groups, cuda
         case 17: expdec_gu_t<17>(gy, cap_groups, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
         case 18: expdec_gu_t<18>(gy, cap_groups, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
         case 21: expdec_gu_t<21>(gy, cap_groups, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
-        default: expdec_gu_t<22>(gy, cap_groups, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+        default: std::fprintf(stderr, "DEADEND expdec gu type %d\n", L.gu_type); std::exit(1);
     }
     return true;
 }
@@ -4939,6 +4999,19 @@ void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, c
     }
     else if (g_no_sub16_gu) native_down_multi_kernel<TD, false><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     else native_down_multi_kernel<TD, true><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+    if constexpr (TD == 14) {
+        cudaStreamCaptureStatus capst = cudaStreamCaptureStatusNone;
+        cudaStreamIsCapturing(s, &capst);
+        static int dbg = 0;
+        if (capst == cudaStreamCaptureStatusNone && dbg++ < 4) {
+            cudaStreamSynchronize(s);
+            float h[4] = {0,0,0,0};
+            cudaMemcpy(h, out, sizeof h, cudaMemcpyDeviceToHost);
+            std::fprintf(stderr, "Q4F_DOWN out=%g %g %g %g d_row=%lld down_off=%lld n_embd=%lld n_ff=%lld\n",
+                         h[0], h[1], h[2], h[3], (long long) L.d_row, (long long) L.down_off,
+                         (long long) L.n_embd, (long long) L.n_ff);
+        }
+    }
 }
 // ---------------------------------------------------------------- STRATA_DOWN_WS: the decode down projection, staged
 // (opt-in, default off; cc 6.0 only).  native_down_multi_kernel's IQ4_NL (K 40, n_ff 640) and Q2_0 (K 20) rows read each
@@ -5973,6 +6046,7 @@ size_t iq_row_bytes(int t, int64_t n) noexcept {
         case 12: return (size_t) (n / 256) * sizeof(block_q4_K);
         case 13: return (size_t) (n / 256) * sizeof(block_q5_K);
         case 14: return (size_t) (n / 256) * sizeof(block_q6_K);
+        case 44: return (size_t) (n / QK_Q4F) * sizeof(block_q4f);   // Q4F
         case 7: return (size_t) (n / 32) * sizeof(block_q5_1);
         case 6: return (size_t) (n / 32) * sizeof(block_q5_0);
         case 2: return (size_t) (n / 32) * sizeof(block_q4_0);
@@ -6111,6 +6185,9 @@ const float* hadamard_device_signs(const float* host, int width) {
 }
 
 bool native_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff) noexcept {
+    if (gu_type == 44) {   // Q4F gate/up, Q6_K down
+        return d_type == 14 && n_embd > 0 && n_ff > 0 && (n_embd % 256) == 0 && (n_ff % 256) == 0;
+    }
 #if defined(STRATA_HAVE_Q4S)
     if (gu_type == strata::core::kNativeTypeQ4s && d_type == strata::core::kNativeTypeQ4s) {
         return n_embd > 0 && n_ff > 0 && (n_embd % 256) == 0 && (n_ff % 128) == 0;
@@ -7317,9 +7394,11 @@ int native_expert_i8_probe_launch(size_t bytes) noexcept {
 }
 
 bool native_expert_i8_prompt(const NativeExpertLayout& L, int64_t group_entries) noexcept {
+
     const int st = i8_switch_state();
     if (st == 0 || group_entries < kI8MinGroupEntries) return false;   // before any device query
-    return i8_expert_takes(st, i8_device_gcn(), group_entries, native_expert_i8_supported(L));
+    const bool sup = native_expert_i8_supported(L);
+    return i8_expert_takes(st, i8_device_gcn(), group_entries, sup);
 }
 
 bool native_expert_i8_by_default() noexcept { return i8_expert_class_default(i8_switch_raw(), i8_device_gcn(), g_i8_mmq_free.load(std::memory_order_relaxed)); }
@@ -7482,8 +7561,9 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
         case 12: i8_launch<12, true>(tm, a, s); break;
         case 13: i8_launch<13, true>(tm, a, s); break;
         case 14: i8_launch<14, true>(tm, a, s); break;
+        case 44: i8_launch<44, true>(tm, a, s); break;   // Q4F gate/up
         case 8: i8_launch<8, true>(tm, a, s); break;
-        default: i8_launch<22, true>(tm, a, s); break;
+        default: std::fprintf(stderr, "DEADEND i8 gu type %d\n", L.gu_type); std::exit(1);
     }
     check("native_expert_i8/gu");
     if (L.d_type == 20) i8_launch<20, false>(tm, a, s);
@@ -7648,6 +7728,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
                            int64_t grid_groups) {
     if (cap_groups <= 0 || cap_entries <= 0) return;
+
     strata::dispatch::kernel(strata::dispatch::kExpert, 0, L.gu_type, (int) L.n_embd, (int) L.n_ff, L.d_type);   // BW-MEASURE: one grouped expert call
     if (L.n_ff % 32 != 0) { std::fprintf(stderr, "native_expert_grouped: n_ff %lld\n", (long long) L.n_ff); std::exit(1); }
     // Blackwell sm_120/sm_121 Tensor Core NVFP4 grouped verify (T >= 2, cap_entries > 10):
@@ -7855,7 +7936,8 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             case 29: native_gu_fused_kernel<29, 256, false, false, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
             case 40: native_gu_fused_kernel<40, 256, false, false, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
             case 42: native_gu_fused_kernel<42, 256, false, false, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
-            default: native_gu_fused_kernel<22, 256, false, false, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+            case 44: native_gu_fused_kernel<44, 256, false, false, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;   // Q4F
+            default: std::fprintf(stderr, "DEADEND gu_fused type %d\n", L.gu_type); std::exit(1);
         }
         } else
         switch (L.gu_type) {
@@ -7886,7 +7968,8 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                 break;
             }
             case 42: STRATA_GU_FUSED_PDL(42); break;
-            default: STRATA_GU_FUSED_PDL(22); break;
+            case 44: STRATA_GU_FUSED_PDL(44); break;   // Q4F
+            default: std::fprintf(stderr, "DEADEND gu_fused pdl type %d\n", L.gu_type); std::exit(1);
         }
 #undef STRATA_GU_FUSED_PDL_512
 #undef STRATA_GU_FUSED_PDL
@@ -7962,6 +8045,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     switch (L.gu_type) {
 #define STRATA_GU(T) case T: launch_gu<T>(ggu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
         STRATA_GU_FMTS(STRATA_GU)
+        STRATA_GU(44)   // Q4F: Split<44> decodes it, the same grouped kernel
 #undef STRATA_GU
         default: std::fprintf(stderr, "native_expert_grouped: gate/up type %d\n", L.gu_type); std::exit(1);
     }
@@ -8063,7 +8147,19 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             case 12: if (halo_sub512) STRATA_DOWN_LDS_PDL_H(12); else STRATA_DOWN_LDS_PDL(12); break;
             case 13: if (halo_sub512) STRATA_DOWN_LDS_PDL_H(13); else STRATA_DOWN_LDS_PDL(13); break;
 #ifdef STRATA_Q6K_EXPERTS
-            case 14: if (halo_sub512) STRATA_DOWN_LDS_PDL_H(14); else STRATA_DOWN_LDS_PDL(14); break;
+            case 14: if (halo_sub512) STRATA_DOWN_LDS_PDL_H(14); else STRATA_DOWN_LDS_PDL(14); {
+                cudaStreamCaptureStatus cs14 = cudaStreamCaptureStatusNone; cudaStreamIsCapturing(s, &cs14);
+                static int d14 = 0;
+                if (cs14 == cudaStreamCaptureStatusNone && d14++ < 4) {
+                    cudaStreamSynchronize(s);
+                    float ho[4] = {0,0,0,0}; block_q8_1 hx;
+                    cudaMemcpy(ho, out, sizeof ho, cudaMemcpyDeviceToHost);
+                    cudaMemcpy(&hx, hq, sizeof hx, cudaMemcpyDeviceToHost);
+                    std::fprintf(stderr, "Q4F_DOWN out=%g %g %g %g hd=%g hq0=%d d_row=%lld down_off=%lld n_embd=%lld\n",
+                                 ho[0], ho[1], ho[2], ho[3], (double) __low2float(hx.ds), (int) hx.qs[0],
+                                 (long long) L.d_row, (long long) L.down_off, (long long) L.n_embd);
+                }
+            } break;
 #endif
             case 16: STRATA_DOWN_LDS_PDL(16); break;
             case 17: STRATA_DOWN_LDS_PDL(17); break;
@@ -8114,6 +8210,16 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         default: std::fprintf(stderr, "native_expert_grouped: down type %d\n", L.d_type); std::exit(1);
     }
     check("native_expert_grouped/down");
+    if (L.gu_type == 44) {
+        cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone; cudaStreamIsCapturing(s, &cs);
+        static int dbg = 0;
+        if (cs == cudaStreamCaptureStatusNone && dbg++ < 4) {
+            cudaStreamSynchronize(s);
+            float h[4] = {0,0,0,0};
+            cudaMemcpy(h, out, sizeof h, cudaMemcpyDeviceToHost);
+            std::fprintf(stderr, "Q4F_EXPERT out=%g %g %g %g n_ff=%lld\n", h[0], h[1], h[2], h[3], (long long) L.n_ff);
+        }
+    }
 }
 
 }  // namespace strata::kernels

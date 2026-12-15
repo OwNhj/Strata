@@ -438,7 +438,10 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
     if ((tq_g ? n_embd % kTqBlock : n_embd % blck_size_of(gu_type)) ||
         (tq_d ? n_ff % kTqBlock : n_ff % blck_size_of(d_type)) ||
         n_embd % blck_size_of(vdt_g) || n_ff % blck_size_of(vdt_d)) {
-        err = "native experts: expert geometry is not whole blocks";
+        err = "native experts: expert geometry is not whole blocks (n_embd " + std::to_string(n_embd) +
+              " gu_blck " + std::to_string(tq_g ? 0 : blck_size_of(gu_type)) + " d_blck " + std::to_string(tq_d ? 0 : blck_size_of(d_type)) +
+              " vdt_g " + std::to_string((int) vdt_g) + " vdt_g_blck " + std::to_string(blck_size_of(vdt_g)) +
+              " n_ff " + std::to_string(n_ff) + " vdt_d " + std::to_string((int) vdt_d) + " vdt_d_blck " + std::to_string(blck_size_of(vdt_d)) + ")";
         return false;
     }
     f.gu_type = gu_type;

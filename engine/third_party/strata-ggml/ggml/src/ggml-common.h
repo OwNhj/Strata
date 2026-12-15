@@ -367,6 +367,17 @@ typedef struct {
 } block_q6_K;
 static_assert(sizeof(block_q6_K) == sizeof(ggml_half) + QK_K / 16 + 3*QK_K/4, "wrong q6_K block size/padding");
 
+// Q4F: 256 values, asymmetric 4-bit, one F16 outer scale, one E4M3 scale and minimum per
+// 32-value sub-block; nibbles in k order (even k = low nibble).
+#define QK_Q4F 256
+typedef struct {
+    ggml_half d;            // outer scale
+    uint8_t   sc[8];        // E4M3 scale   of each 32-value sub-block, divided by d
+    uint8_t   mn[8];        // E4M3 minimum of each 32-value sub-block, divided by d
+    uint8_t   qs[QK_Q4F/2]; // 8 sub-blocks x 16 bytes
+} block_q4f;
+static_assert(sizeof(block_q4f) == 146, "block_q4f: 146 bytes per 256 values");
+
 // This is only used for intermediate quantization and dot products
 typedef struct {
     float   d;              // delta

@@ -8,6 +8,7 @@
 #include "internal.hpp"
 
 #include <cassert>
+#include <cstdio>
 
 #include <cstdlib>
 
@@ -975,6 +976,34 @@ void dot_iq4_xs_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA
     *s = sumf;
 }
 
+// Q4F: w = d*(sc*q + mn) per 32 values, E4M3 scales, against q8_K (256-value blocks).
+static inline float dot_q4f_e4m3(uint8_t c) {
+    const float sign = (c & 0x80) ? -1.0f : 1.0f;
+    const int e = (c >> 3) & 0x0F, m = c & 0x07;
+    if (e == 0) return sign * (m / 8.0f) * (1.0f/64.0f);
+    return sign * (1.0f + m/8.0f) * std::ldexp(1.0f, e - 7);
+}
+
+static void dot_q4f_q8_K_generic(int n, float* s, const void* vx, const void* vy) {
+    const block_q4f*  STRATA_RESTRICT x = (const block_q4f*) vx;
+    const block_q8_K* STRATA_RESTRICT y = (const block_q8_K*) vy;
+    const int nb = n / 256;
+    float sumf = 0.0f;
+    for (int i = 0; i < nb; ++i) {
+        const float d = fp16_to_fp32(x[i].d) * y[i].d;
+        for (int sb = 0; sb < 8; ++sb) {
+            const int8_t* yq = y[i].qs + sb*32;
+            const uint8_t* qs = x[i].qs + sb*16;
+            int q = 0;
+            for (int j = 0; j < 16; ++j)
+                q += (int) (qs[j] & 0x0F) * (int) yq[2*j] + (int) (qs[j] >> 4) * (int) yq[2*j + 1];
+            const int X = (int) y[i].bsums[2*sb] + (int) y[i].bsums[2*sb + 1];
+            sumf += d * (dot_q4f_e4m3(x[i].sc[sb]) * (float) q + dot_q4f_e4m3(x[i].mn[sb]) * (float) X);
+        }
+    }
+    *s = sumf;
+}
+
 }  // namespace generic
 
 namespace {
@@ -985,7 +1014,12 @@ const DotKernel kGeneric[] = {
     ENTRY(NVFP4, Q8_0, nvfp4_q8_0), ENTRY(Q2_K, Q8_K, q2_K_q8_K),   ENTRY(Q3_K, Q8_K, q3_K_q8_K),   ENTRY(Q4_K, Q8_K, q4_K_q8_K),
     ENTRY(Q5_K, Q8_K, q5_K_q8_K),   ENTRY(Q6_K, Q8_K, q6_K_q8_K),   ENTRY(IQ1_S, Q8_K, iq1_s_q8_K),  ENTRY(IQ1_M, Q8_K, iq1_m_q8_K),
     ENTRY(IQ2_XXS, Q8_K, iq2_xxs_q8_K), ENTRY(IQ2_XS, Q8_K, iq2_xs_q8_K), ENTRY(IQ2_S, Q8_K, iq2_s_q8_K), ENTRY(IQ3_XXS, Q8_K, iq3_xxs_q8_K),
-    ENTRY(IQ3_S, Q8_K, iq3_s_q8_K), ENTRY(IQ4_XS, Q8_K, iq4_xs_q8_K),
+    ENTRY(IQ3_S, Q8_K, iq3_s_q8_K), ENTRY(IQ4_XS, Q8_K, iq4_xs_q8_K), ENTRY(Q4F, Q8_K, q4f_q8_K),
+    // Q4F has no arch-specific implementation yet: the same scalar row serves every arithmetic
+    // variant the layer asks for (gather() matches on arith exactly).
+    {generic::dot_q4f_q8_K_generic, Type::Q4F, Type::Q8_K, Arith::Avx,  Isa::Scalar, "avx_q4f_q8_K"},
+    {generic::dot_q4f_q8_K_generic, Type::Q4F, Type::Q8_K, Arith::Avx2, Isa::Scalar, "avx2_q4f_q8_K"},
+    {generic::dot_q4f_q8_K_generic, Type::Q4F, Type::Q8_K, Arith::Neon, Isa::Scalar, "neon_q4f_q8_K"},
 };
 #undef ENTRY
 }  // namespace

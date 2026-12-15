@@ -367,6 +367,20 @@ typedef struct {
 } block_q6_K;
 static_assert(sizeof(block_q6_K) == 210, "block_q6_K: 210 bytes per 256 values");
 
+// block_q4f: 256 values, asymmetric 4-bit in 8 sub-blocks of 32,
+// one F16 outer scale, one E4M3 scale and one E4M3 minimum per sub-block,
+// nibbles in k order (even k = low nibble) so a WMMA lane's 16 consecutive k
+// are 8 contiguous bytes.  w = d * (sc[sb]*q + mn[sb]).
+#define QK_Q4F 256
+typedef struct {
+    uint8_t   qs[QK_Q4F/2]; // 8 sub-blocks x 16 bytes, even k = low nibble (offset 0: 16-byte aligned)
+    uint8_t   sc[8];        // E4M3 scale  of each 32-value sub-block, divided by d
+    uint8_t   mn[8];        // E4M3 minimum of each 32-value sub-block, divided by d
+    ggml_half d;            // outer scale of the 256 values
+    uint8_t   pad[14];      // pad to 160 bytes: block stride 16-multiple, every qs 16-byte aligned
+} block_q4f;
+static_assert(sizeof(block_q4f) == 160, "block_q4f: 160 bytes per 256 values (146 data + 14 pad)");
+
 // block_q8_K: 8-bit activations for the K-quant dot products, with the sums of each 16
 typedef struct {
     float d;
