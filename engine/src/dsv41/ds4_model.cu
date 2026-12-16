@@ -4092,6 +4092,19 @@ struct Model::Impl {
                 // one rule (ds4_experts_rule.hpp: attn_slab_rows): the chunk's whole slab (<= 1024 rows) where the cards hold half the
                 // experts or more (4 x R9700, +9% prompt), up to 2048 rows where the VRAM is spare, the base otherwise
                 c.A = strata::ds4::attn_slab_rows(env, chunk, base, spare, bpr, rdna4() ? share : 0.0, defaults_026());
+                // RDNA4 with the experts read in place and a large automatic chunk: the dense projections (q_b,
+                // wo_a/b) are dequantized once a slab, so the 256-row base slab pays that work 4x more often than a
+                // 1024-row one.  Measured on 1 x R9700, IQ1_M pack, chunk 32768, --experts 6: a 4K prompt 363.8 ->
+                // 401.1 tok/s (8.32 -> 7.55 s), a 12K prompt 912.4 -> 1024.9 tok/s (13.24 -> 11.79 s), for 32 fewer
+                // VRAM experts (2526 -> 2494, 1.3% of the expert tier).  Auto only (an explicit DS4_ATTN_SLAB wins);
+                // if the buffers do not fit, the load retries with the base slab (slab_auto_grew_).
+                if (env < 0 && rdna4() && file_experts && chunk >= 4096 && c.A < 1024) {
+                    const int want = std::max(c.A, std::min(chunk, 1024) / 64 * 64);
+                    if (want > c.A) {
+                        c.A = want;
+                        slab_auto_grew_ = true;
+                    }
+                }
                 if (env < 0 && c.A > base) {
                     slab_auto_grew_ = true;
                     if (di == 0 && o.verbose) {
