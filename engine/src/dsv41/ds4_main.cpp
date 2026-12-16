@@ -114,7 +114,7 @@ std::vector<int> parse_ids(const std::string& s) {
 
 void usage() {
     std::fprintf(stderr,
-                 "maya-ds4 --pack <model>/maya-ds4 [--gpus 0,1,...] [--max-context N] [--reserve-mib N]\n"
+                 "maya-ds4 --pack <model>/maya-ds4 [--gpus 0,1,...] [--helper-gpus 0,1,...] [--helper-gb G[,G...]] [--max-context N] [--reserve-mib N]\n"
                  "           [--vram-experts F] [--cpu-threads N] [--expert-profile FILE|none] [--profile-readonly] [--ssd-cache GB] [--ssd-policy lru|lfu|lfulru] [--no-expert-cache] [--verbose]\n"
                  "           [--tp N] [--threads on|off] [--prefill-chunk N] [--dspark on|off|none|auto] [--dspark-block N] [--dspark-conf F] [--experts N|auto]\n"
                  "           [--vision on|off] [--vision-resident (--serve: keep the picture tower on the card; default: in RAM between pictures)] [--mmap-experts on|off|auto] [--parallel N (--serve: N conversations at once)]\n"
@@ -1479,11 +1479,12 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         const auto& s = m.stats();
         std::fprintf(stderr,
                      "maya ds4 serve: prompt %zu tokens = %zu reused + %zu read in %.0f ms (%.1f tok/s), %lld generated "
-                     "in %.0f ms (%.2f tok/s); CPU lane %.1f%% of the experts\n",
+                     "in %.0f ms (%.2f tok/s); CPU lane %.1f%% of the experts, helper %lld\n",
                      r.ids.size(), from, r.ids.size() - from, t1 - t0,
                      t1 > t0 ? 1000.0 * (double) (r.ids.size() - from) / (t1 - t0) : 0.0, produced, t2 - t1,
                      t2 > t1 ? 1000.0 * (double) produced / (t2 - t1) : 0.0,
-                     s.experts ? 100.0 * (double) s.cpu_experts / (double) s.experts : 0.0);
+                     s.experts ? 100.0 * (double) s.cpu_experts / (double) s.experts : 0.0,
+                     (long long) s.helper_experts);
         if (d_off > 0) std::fprintf(stderr, "maya ds4 serve: drafts %lld of %lld kept; %s\n", d_acc, d_off,
                                     per_position(s_dec, s).c_str());
         if (nan_stop) {   // (its state holds the NaNs: the next request starts from nothing)
@@ -2520,6 +2521,16 @@ int main(int argc, char** argv) {
         if (a == "--pack") o.pack = val("--pack");
         else if (a == "--gpus") {
             for (int g : parse_ids(val("--gpus"))) o.gpus.push_back(g);
+        } else if (a == "--helper-gpus") {
+            for (int g : parse_ids(val("--helper-gpus"))) o.helper_gpus.push_back(g);
+        } else if (a == "--helper-gb") {
+            const std::string v = val("--helper-gb");
+            o.helper_gb.clear();
+            for (const char* p = v.c_str(); *p;) {
+                o.helper_gb.push_back(std::atof(p));
+                while (*p && *p != ',') ++p;
+                if (*p == ',') ++p;
+            }
         } else if (a == "--max-context") o.max_context = std::atoll(val("--max-context").c_str());
         else if (a == "--reserve-mib") o.reserve_mib = std::atoll(val("--reserve-mib").c_str());
         else if (a == "--vram-experts") { o.vram_experts = std::atof(val("--vram-experts").c_str()); o.vram_experts_auto = false; }

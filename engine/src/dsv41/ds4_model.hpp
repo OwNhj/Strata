@@ -27,6 +27,10 @@ struct Options {
     std::string pack;                 // <model>/maya-ds4
     int64_t max_context = 32768;
     std::vector<int> gpus;            // empty: every visible GPU
+    // helper GPUs: visible GPU ids outside --gpus that hold and compute routed experts the layer GPUs leave to the CPU
+    // lane.  Empty: no helper.  helper_gb: optional pool size per helper in decimal GB (empty or 0: auto from free VRAM).
+    std::vector<int> helper_gpus;
+    std::vector<double> helper_gb;
     int64_t reserve_mib = 600;        // VRAM left free on each GPU
     bool vram_experts_auto = true;    // (Metal: no --vram-experts given: the share the anonymous-memory cap leaves - metal_expert_cap)
     double vram_experts = 1.0;        // the share of the expert budget to use (tests: less, so the CPU lane works)
@@ -86,6 +90,7 @@ struct Stats {
     int64_t tokens = 0;
     int64_t experts = 0, cpu_experts = 0;   // routed experts run, and how many of them on the CPU lane
     int64_t stream_experts = 0;             // ... and how many of the others streamed to the GPU (the PCIe lane)
+    int64_t helper_experts = 0;             // ... and how many of the others a helper GPU computed (--helper-gpus)
     double cpu_ms = 0.0, gpu_wait_ms = 0.0;   // the CPU lane's time; the host's waits for the routing
     double layer_ms = 0.0, head_ms = 0.0, engram_ms = 0.0;   // the layers' host time in all; the head's wait; Engram reads
     int64_t eg_rows = 0, eg_hits = 0, eg_reads = 0;   // Engram rows asked for, served without a read, read from the files
