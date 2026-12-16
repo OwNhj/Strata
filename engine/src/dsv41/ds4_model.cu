@@ -7678,9 +7678,26 @@ struct Model::Impl {
     std::string vision_err;              // why the tower did not load (pictures off), or empty
     std::vector<uint16_t> img_mark[3];   // image_start, image_newline, image_end: BF16 [dim]
     std::vector<Image> imgs;             // the pictures of the prompt being fed, by start
-    // a BF16 (or, rounded to nearest even, F32) tensor of n values into dst
+    // a BF16 (or Q8_0 dequantized, or, rounded to nearest even, F32) tensor of n values into dst
     bool read_bf16(const Tensor& t, size_t n, void* dst) {
         if (t.dtype == "BF16") return t.bytes == n * 2 && pk.read(t, dst);
+        if (t.dtype == "Q8_0") {   // (a quantized vision tower: dequantize to the BF16 the tower reads)
+            if (n % 32 != 0 || t.bytes != n / 32 * 34) return false;
+            std::vector<uint8_t> q(t.bytes);
+            if (!pk.read(t, q.data())) return false;
+            uint16_t* o = (uint16_t*) dst;
+            for (size_t b = 0; b < n / 32; ++b) {
+                const uint8_t* p = q.data() + b * 34;
+                const float d = f16_to_f32((uint16_t) (p[0] | (p[1] << 8)));
+                for (int j = 0; j < 32; ++j) {
+                    const float v = d * (float) (int8_t) p[2 + j];
+                    uint32_t u;
+                    std::memcpy(&u, &v, 4);
+                    o[b * 32 + (size_t) j] = (uint16_t) ((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+                }
+            }
+            return true;
+        }
         if (t.dtype != "F32" || t.bytes != n * 4) return false;
         std::vector<float> f(n);
         if (!pk.read(t, f.data())) return false;
