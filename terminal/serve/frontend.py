@@ -206,6 +206,8 @@ EFFORT_HY4_FLASH = {"none": None, "off": None, "minimal": None, "disabled": None
               "no_think": None,
               "low": "low", "medium": "high", "high": "high", "xhigh": "max", "max": "max",
               "maximum": "max"}
+EFFORT_DEEPSEEK = {"none": None, "off": None, "minimal": None, "disabled": None, "false": None,
+                   "low": "low", "medium": "medium", "high": "high", "xhigh": "max", "max": "max", "maximum": "max"}
 _OFF_KWARGS = {"enable_thinking": False}
 _EFFORT_QWEN = dict(EFFORT)
 _FAMILY: str | None = None
@@ -217,6 +219,9 @@ def use_family(family: str | None) -> None:
     _FAMILY = family
     _OFF_KWARGS = {"reasoning_effort": "no_think"} if family == "hy4-flash" else {"enable_thinking": False}
     EFFORT.clear()
+    if family == "deepseek41":
+        EFFORT.update(EFFORT_DEEPSEEK)
+        return
     if family == "hy4-flash":
         EFFORT.update(EFFORT_HY4_FLASH)
         return
@@ -251,9 +256,14 @@ def effort_kwargs(value) -> dict:
     if _FAMILY == "qwen4":
         from serve import qwen4_dialect
         return qwen4_dialect.effort_kwargs(value)
+    if _FAMILY == "deepseek41" and isinstance(value, int) and not isinstance(value, bool):
+        if not 1 <= value <= 100:
+            raise ValueError(f"unknown reasoning effort {value!r}: use none, low, medium, high, max or 1..100")
+        return {"reasoning_effort": value}
     key = str(value).strip().lower()
     if key not in EFFORT:
-        raise ValueError(f"unknown reasoning effort {value!r}: use none, low, medium or high")
+        raise ValueError(f"unknown reasoning effort {value!r}: use none, low, medium or high"
+                         + (", max or 1..100" if _FAMILY == "deepseek41" else ""))
     level = EFFORT[key]
     return dict(_OFF_KWARGS) if level is None else {"reasoning_effort": level}
 

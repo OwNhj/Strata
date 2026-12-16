@@ -188,7 +188,7 @@ def shared_arena_plan(cfg: dict, n_replicas: int, *, shm: str = "/dev/shm", plat
         for e in cfg["replicas"]:
             if isinstance(e, dict):
                 args += [str(a) for a in e.get("args") or []]
-    if any(a in args for a in ARENA_INCOMPATIBLE):
+    if cfg.get("arch") == "deepseek41" or any(a in args for a in ARENA_INCOMPATIBLE):
         return None, "shared expert arena: this model/config has no private expert arena to share; each replica as before"
     if use_memfd is None:
         use_memfd = hasattr(os, "memfd_create") and str(cfg.get("replica_shared_arena")).lower() != "devshm"
