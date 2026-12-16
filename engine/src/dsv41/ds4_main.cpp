@@ -114,9 +114,9 @@ std::vector<int> parse_ids(const std::string& s) {
 
 void usage() {
     std::fprintf(stderr,
-                 "maya-ds4 --pack <model>/maya-ds4 [--gpus 0,1,...] [--helper-gpus 0,1,...] [--helper-gb G[,G...]] [--max-context N] [--reserve-mib N]\n"
+                 "maya-ds4 --pack <model>/maya-ds4 [--gpus 0,1,...] [--expert-cache-device1 N|auto] [--expert-cache-device2 N|auto] [--expert-cache-device3 N|auto] [--max-context N] [--reserve-mib N]\n"
                  "           [--vram-experts F] [--cpu-threads N] [--expert-profile FILE|none] [--profile-readonly] [--ssd-cache GB] [--ssd-policy lru|lfu|lfulru] [--no-expert-cache] [--verbose]\n"
-                 "           [--tp N] [--threads on|off] [--prefill-chunk N] [--dspark on|off|none|auto] [--dspark-block N] [--dspark-conf F] [--experts N|auto]\n"
+                 "           [--tp N] [--threads on|off] [--prefill-chunk N|auto] [--dspark on|off|none|auto] [--dspark-block N] [--dspark-conf F] [--experts N|auto]\n"
                  "           [--vision on|off] [--vision-resident (--serve: keep the picture tower on the card; default: in RAM between pictures)] [--mmap-experts on|off|auto] [--parallel N (--serve: N conversations at once)]\n"
                  "           (--ids I,J,... [--images FILE] [--n N] [--dump-logits FILE] | --serve\n"
                  "           | --encode-image FILE.rgb --size WxH --dump-image OUT\n"
@@ -2521,16 +2521,19 @@ int main(int argc, char** argv) {
         if (a == "--pack") o.pack = val("--pack");
         else if (a == "--gpus") {
             for (int g : parse_ids(val("--gpus"))) o.gpus.push_back(g);
-        } else if (a == "--helper-gpus") {
-            for (int g : parse_ids(val("--helper-gpus"))) o.helper_gpus.push_back(g);
-        } else if (a == "--helper-gb") {
-            const std::string v = val("--helper-gb");
-            o.helper_gb.clear();
-            for (const char* p = v.c_str(); *p;) {
-                o.helper_gb.push_back(std::atof(p));
-                while (*p && *p != ',') ++p;
-                if (*p == ',') ++p;
+        } else if (a == "--expert-cache-device1" || a == "--expert-cache-device2" || a == "--expert-cache-device3") {
+            const int k = a.back() - '0';
+            const std::string v = val(a.c_str());
+            long long n = -1;
+            if (v != "auto") {
+                char* endp = nullptr;
+                n = std::strtoll(v.c_str(), &endp, 10);
+                if (endp == v.c_str() || *endp != '\0' || n <= 0) {
+                    std::fprintf(stderr, "maya-ds4: %s: expected auto or a positive expert count\n", a.c_str());
+                    return 2;
+                }
             }
+            o.expert_cache_device[k] = n;
         } else if (a == "--max-context") o.max_context = std::atoll(val("--max-context").c_str());
         else if (a == "--reserve-mib") o.reserve_mib = std::atoll(val("--reserve-mib").c_str());
         else if (a == "--vram-experts") { o.vram_experts = std::atof(val("--vram-experts").c_str()); o.vram_experts_auto = false; }
@@ -2557,7 +2560,10 @@ int main(int argc, char** argv) {
         else if (a == "--dspark-block") o.dspark_block = std::max(0, std::atoi(val("--dspark-block").c_str()));
         else if (a == "--dspark-depth") g_spec_depth = std::max(1, std::atoi(val("--dspark-depth").c_str()));
         else if (a == "--tp") o.tp = std::max(1, std::atoi(val("--tp").c_str()));
-        else if (a == "--prefill-chunk") o.prefill_chunk = std::max(0, std::atoi(val("--prefill-chunk").c_str()));
+        else if (a == "--prefill-chunk") {
+            const std::string v = val("--prefill-chunk");
+            o.prefill_chunk = v == "auto" ? -1 : std::max(0, std::atoi(v.c_str()));
+        }
         else if (a == "--threads") o.threads = val("--threads") != "off";
         else if (a == "--vision") o.vision = val("--vision") != "off";
         else if (a == "--vision-resident") vision_resident = true;

@@ -9401,7 +9401,7 @@ struct Model::Impl {
     }
 
 
-    // ---- helper GPUs (--helper-gpus / --helper-gb): a GPU outside --gpus that holds routed experts the layer GPUs
+    // ---- helper expert caches (--expert-cache-device1..3 N|auto): a GPU outside --gpus that holds routed experts the layer GPUs
     // leave to the CPU lane, and computes them on their own stream while the CPU lane computes the rest.  The CPU
     // service thread adds the helper's weighted sum into the same answer (Resp.part) the layer GPU reads, so the
     // layer GPU and its kernels do not change.  Each layer is owned by one helper; its pool holds whole expert blobs
@@ -9444,18 +9444,25 @@ struct Model::Impl {
     }
 
     bool helper_init(std::string& err) {
-        if (o.helper_gpus.empty()) return true;
+        std::vector<int> helper_ids;
+        std::vector<long long> helper_specs;
+        for (int k = 1; k <= 3; ++k) {
+            if (o.expert_cache_device[k] == 0) continue;
+            helper_ids.push_back(k);
+            helper_specs.push_back(o.expert_cache_device[k]);
+        }
+        if (helper_ids.empty()) return true;
         if (!moe_token_path) {
-            std::fprintf(stderr, "ds4: --helper-gpus: the CPU-lane service path is off (DS4_MOE_TOKEN=0); helpers are ignored\n");
+            std::fprintf(stderr, "ds4: --expert-cache-device1..3: the CPU-lane service path is off (DS4_MOE_TOKEN=0); helper caches are ignored\n");
             return true;
         }
         int cur = 0;
         cudaGetDevice(&cur);
         int ndev = 0;
         if (cudaGetDeviceCount(&ndev) != cudaSuccess) { err = "helper: cudaGetDeviceCount failed"; return false; }
-        const int H = (int) o.helper_gpus.size();
+        const int H = (int) helper_ids.size();
         for (int h = 0; h < H; ++h) {
-            const int id = o.helper_gpus[(size_t) h];
+            const int id = helper_ids[(size_t) h];
             if (id < 0 || id >= ndev) {
                 err = "helper GPU " + std::to_string(id) + " is not a visible device (0.." + std::to_string(ndev - 1) + ")";
                 cudaSetDevice(cur);
@@ -9491,7 +9498,7 @@ struct Model::Impl {
         for (int h = 0; h < H; ++h) {
             HelperDev& D = hlp_devs[(size_t) h];
             D.idx = h;
-            D.id = o.helper_gpus[(size_t) h];
+            D.id = helper_ids[(size_t) h];
             if (cudaSetDevice(D.id) != cudaSuccess) { err = "helper GPU " + std::to_string(D.id) + ": cudaSetDevice failed"; cudaSetDevice(cur); return false; }
             cudaDeviceProp prop{};
             if (cudaGetDeviceProperties(&prop, D.id) == cudaSuccess) D.name = prop.name;
@@ -9505,11 +9512,7 @@ struct Model::Impl {
             if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) { err = "helper GPU " + std::to_string(D.id) + ": cudaMemGetInfo failed"; cudaSetDevice(cur); return false; }
             const uint64_t reserve = (uint64_t) (o.reserve_mib > 0 ? o.reserve_mib : 0) << 20;
             const uint64_t margin = (uint64_t) 1536 << 20;   // scratch, kernels, safety
-            uint64_t cap = 0;
-            if (h < (int) o.helper_gb.size() && o.helper_gb[(size_t) h] > 0.0)
-                cap = (uint64_t) (o.helper_gb[(size_t) h] * 1e9);
-            else
-                cap = free_b > reserve + margin ? (uint64_t) free_b - reserve - margin : 0;
+            uint64_t cap = free_b > reserve + margin ? (uint64_t) free_b - reserve - margin : 0;
             if (cap > free_b) cap = free_b > (uint64_t) 256 << 20 ? (uint64_t) free_b - ((uint64_t) 256 << 20) : 0;
             if (cap == 0) { err = "helper GPU " + std::to_string(D.id) + ": no free VRAM for a pool"; cudaSetDevice(cur); return false; }
             D.cap_bytes = cap;
@@ -9527,12 +9530,18 @@ struct Model::Impl {
             for (size_t i = 0; i < L.size(); ++i) if (hlp_layers[i].helper == h) ++nl;
             if (nl == 0) continue;
             const uint64_t share = cap / (uint64_t) nl;
-            uint64_t used = 0;
+            const long long want = helper_specs[(size_t) h];   // -1: auto; > 0: total slots on this card
+            uint64_t used = 0, budget = cap;
+            int aidx = 0;
             for (size_t i = 0; i < L.size(); ++i) {
                 if (hlp_layers[i].helper != h) continue;
                 Layer& l = L[i];
                 const size_t stride = (l.blob + 255ull) & ~(size_t) 255ull;
-                int slots = (int) (share / (uint64_t) stride);
+                int slots = want > 0 ? (int) (want / nl + (aidx < (int) (want % nl) ? 1 : 0))
+                                     : (int) (share / (uint64_t) stride);
+                ++aidx;
+                if (slots > 0 && (uint64_t) slots > budget / (uint64_t) stride)
+                    slots = (int) (budget / (uint64_t) stride);
                 if (slots <= 0) { hlp_layers[i].helper = -1; continue; }
                 HelperLayer& HL = hlp_layers[i];
                 HL.slots = slots;
@@ -9546,10 +9555,12 @@ struct Model::Impl {
                     return false;
                 }
                 used += (uint64_t) slots * stride;
+                budget -= (uint64_t) slots * stride;
                 D.slots_total += (size_t) slots;
             }
-            std::fprintf(stderr, "ds4: helper GPU %d (%s, %.1f GB total): pool %.1f GB = %zu expert slots in %d of %d layers\n",
-                         D.id, D.name.c_str(), (double) total_b / 1e9, (double) used / 1e9, D.slots_total, nl, (int) L.size());
+            const std::string mode = want > 0 ? (std::to_string(want) + " experts requested") : std::string("auto");
+            std::fprintf(stderr, "ds4: helper GPU %d (%s, %.1f GB total): pool %.1f GB = %zu expert slots in %d of %d layers (%s)\n",
+                         D.id, D.name.c_str(), (double) total_b / 1e9, (double) used / 1e9, D.slots_total, nl, (int) L.size(), mode.c_str());
         }
         cudaSetDevice(cur);
         return true;

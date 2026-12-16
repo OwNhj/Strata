@@ -27,10 +27,11 @@ struct Options {
     std::string pack;                 // <model>/maya-ds4
     int64_t max_context = 32768;
     std::vector<int> gpus;            // empty: every visible GPU
-    // helper GPUs: visible GPU ids outside --gpus that hold and compute routed experts the layer GPUs leave to the CPU
-    // lane.  Empty: no helper.  helper_gb: optional pool size per helper in decimal GB (empty or 0: auto from free VRAM).
-    std::vector<int> helper_gpus;
-    std::vector<double> helper_gb;
+    // Helper expert caches, official Strata naming: --expert-cache-device1..3 N|auto.  The index is the visible device
+    // id (same numbering as --gpus, outside the layer devices); 0: not given, -1: auto from free VRAM, >0: that many
+    // expert slots on the card (spread over the layers it owns).  Each helper holds and computes expert blobs the
+    // layer GPUs leave to the CPU lane.
+    long long expert_cache_device[4] = {0, 0, 0, 0};   // index 1..3 = visible device id 1..3
     int64_t reserve_mib = 600;        // VRAM left free on each GPU
     bool vram_experts_auto = true;    // (Metal: no --vram-experts given: the share the anonymous-memory cap leaves - metal_expert_cap)
     double vram_experts = 1.0;        // the share of the expert budget to use (tests: less, so the CPU lane works)
