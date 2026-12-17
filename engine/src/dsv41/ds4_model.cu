@@ -690,6 +690,8 @@ __global__ void pred_proj_k(const float* x, int D, float* out) {
     out[(size_t) t * 256 + j] = a * rsqrtf((float) D);
 }
 
+constexpr int kHelperRows = 1024;   // helper PP: rows a batched helper set call takes
+
 struct Chunk {
     int C = 0, A = 0, AI = 0;
     int HQ = 0, OG = 0, FF = 0;              // (lay_chunk: this device's heads' width, wo_a groups, FFN share)
@@ -702,11 +704,12 @@ struct Chunk {
           *latent = nullptr, *ikr = nullptr, *q = nullptr, *o = nullptr, *oa = nullptr, *iq = nullptr, *iw = nullptr,
           *scores = nullptr, *bm = nullptr, *mix = nullptr, *a_pre = nullptr, *a_post = nullptr, *a_comb = nullptr,
           *f_pre = nullptr, *f_post = nullptr, *f_comb = nullptr, *pre = nullptr, *glog = nullptr, *rw = nullptr,
-          *sg = nullptr, *su = nullptr, *y = nullptr, *eg_x = nullptr, *eg_kv = nullptr;
+          *sg = nullptr, *su = nullptr, *y = nullptr, *eg_x = nullptr, *eg_kv = nullptr, *hx = nullptr;
     uint16_t *x16 = nullptr, *qr16 = nullptr, *o16 = nullptr, *oa16 = nullptr, *lat16 = nullptr, *sh16 = nullptr,
              *h16 = nullptr, *eg_x16 = nullptr, *ext = nullptr, *w16 = nullptr, *emb = nullptr;
     size_t w16_elems = 0;
-    int *ridx = nullptr, *topk = nullptr, *cand = nullptr, *bounds = nullptr, *row_tok = nullptr, *pos = nullptr;
+    int *ridx = nullptr, *topk = nullptr, *cand = nullptr, *bounds = nullptr, *row_tok = nullptr, *pos = nullptr,
+        *hpos = nullptr;
     uint8_t* eg_rows = nullptr;
     int* bounds_pin = nullptr;   // pinned: the sort's bounds, read back
     // the CPU lane's experts streamed in: ring_n VRAM slots of ring_stride bytes in kParts parts, a batch a part,
@@ -3978,6 +3981,8 @@ struct Model::Impl {
             put(c.glog, Z * 1024), put(c.ridx, Z * kPicks), put(c.rw, Z * kPicks), put(c.row_tok, Z * kPicks);
             put(c.pos, Z * kPicks), put(c.sg, Z * FF), put(c.su, Z * FF), put(c.sh16, Z * FF), put(c.h16, (Z + kH16Pad) * FF);
             put(c.y, Z * D);
+            put(c.hx, (size_t) std::min(kHelperRows, C) * D);
+            put(c.hpos, Z * kPicks);
             if (c.has_first) put(c.emb, Z * D);
             if (c.has_eg) put(c.eg_rows, Z * cols * (ehd + ehd / 32));
         }
@@ -4510,6 +4515,9 @@ struct Model::Impl {
                 const size_t v = (size_t) l0.n_slots + (size_t) bt.j0 + (size_t) i;   // (the streamed ones' virtual slots)
                 return S.routed_bounds[v + 1] > S.routed_bounds[v];
             };
+            const auto helper_skip = [&](int i) {
+                return helper_active(bt.il, l0.host_list[(size_t) (bt.j0 + i)]);
+            };
             int mi = 0;
             for (int m = 0; m < l0.nm; ++m)
                 if (member(l0, m).dev == di) mi = m;
@@ -4523,6 +4531,7 @@ struct Model::Impl {
                 std::atomic<bool> bad{false};
                 const double t_st = now_ms();
                 c.readers->run(bt.n, [&](int i) {
+                    if (helper_skip(i)) return;   // (the helper computes it in its own pool)
                     if (!picked(i)) return;   // (an expert no row of the chunk routed to)
                     const int e = l0.host_list[(size_t) (bt.j0 + i)];
                     if (l0.lay.fmt == gg::kFmtMXFP4 ? !read_mx(l0, e, sb + (size_t) i * c.stage_stride)
@@ -4539,6 +4548,7 @@ struct Model::Impl {
             }
             const double t_dma = now_ms();
             for (int i = 0; i < bt.n; ++i) {
+                if (helper_skip(i)) continue;
                 if (!picked(i)) {
                     ++S.skipped;
                     g_skip_count.skipped.fetch_add(1, std::memory_order_relaxed);
@@ -4698,6 +4708,10 @@ struct Model::Impl {
             return a.first > b.first;
         });
         if (cand.size() > (size_t) (c.S + c.ring_n)) cand.resize((size_t) (c.S + c.ring_n));
+        cand.erase(std::remove_if(cand.begin(), cand.end(), [&](const std::pair<double, int>& x) {
+                       return helper_active(il, x.second);
+                   }),
+                   cand.end());
         std::vector<char> is((size_t) l.n_exp, 0);
         int j = 0;
         for (const auto& x : cand) {
@@ -4721,7 +4735,8 @@ struct Model::Impl {
         }
         for (int e : l.host_list) {   // (index order: their virtual slots ascending)
             const int v = vs[e];
-            if (v >= l.pv_n + c.n_spec && b[(size_t) v + 1] > b[(size_t) v]) flow_push(c, l, mi, k, e, v);
+            if (v >= l.pv_n + c.n_spec && b[(size_t) v + 1] > b[(size_t) v] && !helper_active(il, e))
+                flow_push(c, l, mi, k, e, v);
         }
     }
     // the next (chunk, layer) of the device after (k, il) in the run's order that streams experts (false: none) - a
@@ -4924,7 +4939,13 @@ struct Model::Impl {
             // a batch's bounds are fixed by the stream alone (bmax items, never across the ring's end), never by what
             // has landed: the experts' outputs are summed batch after batch (the VRAM ones' shares between them), so
             // the sums come out the same on every run whatever the reads' timing
-            const size_t i0 = c.n_comp, i1 = std::min({le, i0 + bmax, (i0 / R + 1) * R});
+            const size_t i0 = c.n_comp;
+            size_t i1 = std::min({le, i0 + bmax, (i0 / R + 1) * R});
+            while (i1 > i0 + 1) {   // helper experts removed from the flow leave non-zero row gaps: batch up to a gap
+                const size_t j = i1 - 1;
+                if (b[(size_t) fit(c, j).v] == b[(size_t) fit(c, j - 1).v + 1]) break;
+                i1 = j;
+            }
             if (!flow_pump(c, err)) return false;
             if (c.n_dma < i1) {   // not all of the batch landed: wait for a read, or for a staging slot's copy
                 const double tw = now_ms();
@@ -9429,6 +9450,11 @@ struct Model::Impl {
         float *x = nullptr, *h = nullptr, *out = nullptr;   // device scratch [D], [kPicks * n_ff], [D]
         unsigned long long* ptr_d = nullptr;                 // device [kWin * kPicks]
         float* w_d = nullptr;                                // device [kWin * kPicks]
+        float* hx = nullptr;                                 // helper PP batch activations [kHelperRows * g.dim]
+        uint16_t* hh16 = nullptr;                            // helper PP gate/up output [kHelperRows * g.ff]
+        float* hy = nullptr;                                 // helper PP down output [kHelperRows * g.dim]
+        int* hidx = nullptr;                                 // helper PP identity row indices [kHelperRows]
+        int* hbounds = nullptr;                              // helper PP bounds [2] = {0, batch rows}
         std::vector<unsigned long long> ptr_h;               // host staging
         std::vector<float> w_h;
         std::vector<float> res_h;                            // host [kWin * D]
@@ -9521,6 +9547,20 @@ struct Model::Impl {
                 cudaSetDevice(cur);
                 return false;
             }
+            {
+                const size_t hb = (size_t) kHelperRows;
+                bool ok = cudaMalloc((void**) &D.hx, hb * (size_t) g.dim * sizeof(float)) == cudaSuccess &&
+                          cudaMalloc((void**) &D.hh16, hb * (size_t) g.ff * sizeof(uint16_t)) == cudaSuccess &&
+                          cudaMalloc((void**) &D.hy, hb * (size_t) g.dim * sizeof(float)) == cudaSuccess &&
+                          cudaMalloc((void**) &D.hidx, hb * sizeof(int)) == cudaSuccess &&
+                          cudaMalloc((void**) &D.hbounds, 2 * sizeof(int)) == cudaSuccess;
+                if (!ok) {
+                    cudaGetLastError();
+                    err = "helper GPU " + std::to_string(D.id) + ": prompt scratch allocation failed";
+                    cudaSetDevice(cur);
+                    return false;
+                }
+            }
             size_t free_b = 0, total_b = 0;
             if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) { err = "helper GPU " + std::to_string(D.id) + ": cudaMemGetInfo failed"; cudaSetDevice(cur); return false; }
             const uint64_t reserve = (uint64_t) (o.reserve_mib > 0 ? o.reserve_mib : 0) << 20;
@@ -9576,7 +9616,77 @@ struct Model::Impl {
                          D.id, D.name.c_str(), (double) total_b / 1e9, (double) used / 1e9, D.slots_total, nl, (int) L.size(), mode.c_str());
         }
         cudaSetDevice(cur);
+        helper_prefill();
         return true;
+    }
+
+    // helper GPU only serves CPU-lane experts (l.slot[e] < 0); the prefill path uses the same test to know
+    // which experts the layer device must leave out of its own stream/set calls
+    bool helper_active(int li, int e) const {
+        if (li < 0 || li >= (int) L.size() || e < 0) return false;
+        const int h = helper_of_layer(li);
+        if (h < 0 || h >= (int) hlp_devs.size() || hlp_devs[(size_t) h].dead) return false;
+        const Layer& l = L[(size_t) li];
+        if (l.mtp || l.nm != 1 || l.lay.fmt != gg::kFmtMXFP4 || e >= l.n_exp || l.slot.empty() ||
+            l.slot[(size_t) e] >= 0)
+            return false;
+        return helper_has(li, e);
+    }
+
+    // fill each helper layer's slots once at start from the hottest CPU-lane experts (the profile's heat, like
+    // mainline RemoteExperts' ranked open) so the first prompt already has helper hits; failures disable the
+    // helper instead of stopping the text model
+    void helper_prefill() {
+        int cur = 0;
+        if (cudaGetDevice(&cur) != cudaSuccess) { cudaGetLastError(); return; }
+        for (size_t li = 0; li < L.size(); ++li) {
+            HelperLayer& HL = hlp_layers[li];
+            if (HL.helper < 0 || HL.slots <= 0) continue;
+            HelperDev& D = hlp_devs[(size_t) HL.helper];
+            if (D.dead) continue;
+            Layer& l = L[li];
+            if ((int) l.slot.size() != l.n_exp) continue;
+            std::vector<int> cand;
+            for (int e = 0; e < l.n_exp; ++e)
+                if (l.slot[(size_t) e] < 0) cand.push_back(e);
+            if (cand.empty()) continue;
+            std::stable_sort(cand.begin(), cand.end(), [&](int a, int b) {
+                const float ha = (size_t) a < l.heat.size() ? l.heat[(size_t) a] : 0.0f;
+                const float hb = (size_t) b < l.heat.size() ? l.heat[(size_t) b] : 0.0f;
+                if (ha != hb) return ha > hb;
+                return a < b;
+            });
+            const int n = std::min((int) cand.size(), HL.slots);
+            if (D.blob_h.size() < l.blob) D.blob_h.resize(l.blob);
+            if (cudaSetDevice(D.id) != cudaSuccess) { cudaGetLastError(); D.dead = true; continue; }
+            for (int k = 0; k < n; ++k) {
+                const int e = cand[(size_t) k];
+                if (HL.slot_of_exp[(size_t) e] >= 0) continue;
+                int s = -1;
+                for (int q = 0; q < HL.slots; ++q)
+                    if (HL.exp_of_slot[(size_t) q] < 0) { s = q; break; }
+                if (s < 0) break;
+                if (!read_mx(l, e, D.blob_h.data())) {
+                    std::fprintf(stderr, "ds4: helper GPU %d: prefill read of layer %d expert %d failed; helper disabled\n",
+                                 D.id, l.il, e);
+                    D.dead = true;
+                    break;
+                }
+                uint8_t* dst = HL.base_d + (size_t) s * HL.stride;
+                if (cudaMemcpyAsync(dst, D.blob_h.data(), l.blob, cudaMemcpyHostToDevice, D.st) != cudaSuccess ||
+                    cudaStreamSynchronize(D.st) != cudaSuccess) {
+                    cudaGetLastError();
+                    std::fprintf(stderr, "ds4: helper GPU %d: prefill copy of layer %d expert %d failed; helper disabled\n",
+                                 D.id, l.il, e);
+                    D.dead = true;
+                    break;
+                }
+                HL.slot_of_exp[(size_t) e] = s;
+                HL.exp_of_slot[(size_t) s] = e;
+                ++D.fills;
+            }
+        }
+        cudaSetDevice(cur);
     }
 
     bool helper_launch(int li, const Layer& l, const std::vector<std::pair<int, int>>& hp, const Req& r, int T) {
@@ -9749,6 +9859,156 @@ struct Model::Impl {
             ++D.fills;
             return;   // one fill per request (throttled by DS4_HELPER_FILL_MS)
         }
+    }
+
+    struct HelperChunkRow {
+        int t = 0;
+        int i = 0;
+    };
+
+    // the chunked prompt path's helper compute: the layer device leaves out the CPU-lane experts helper_active()
+    // names (from its stream and set calls), and this method computes those experts' rows in the helper's VRAM
+    // with the same prompt set kernels, then adds their weighted outputs into c.acc.  Batches stay within
+    // kHelperRows and are per expert because each helper slot's blob lives at its own pool offset.
+    bool helper_chunk_run(Dev& d, Chunk& c, Layer& L0, int mi, int T, std::string& err) {
+        if (L0.nm != 1 || mi != 0 || T <= 0) return true;
+        const int li = L0.il;
+        const int h = helper_of_layer(li);
+        if (h < 0 || h >= (int) hlp_devs.size()) return true;
+        HelperDev& D = hlp_devs[(size_t) h];
+        if (D.dead) return true;
+        Layer& l = member(L0, mi);
+        if (l.lay.fmt != gg::kFmtMXFP4 || (int) l.slot.size() != l.n_exp) return true;
+        const int nk = T * kPicks;
+        std::vector<int> ridx((size_t) nk);
+        cudaSetDevice(d.id);
+        if (cudaMemcpyAsync(ridx.data(), c.ridx, (size_t) nk * sizeof(int), cudaMemcpyDeviceToHost, d.st) != cudaSuccess ||
+            cudaStreamSynchronize(d.st) != cudaSuccess) {
+            cudaGetLastError();
+            err = "helper: prompt routing readback failed";
+            return false;
+        }
+        std::vector<std::vector<HelperChunkRow>> rows((size_t) l.n_exp);
+        size_t total = 0;
+        for (int t = 0; t < T; ++t)
+            for (int i = 0; i < l.k_exp; ++i) {
+                const int e = ridx[(size_t) t * kPicks + i];
+                if (e < 0 || e >= l.n_exp || !helper_active(li, e)) continue;
+                rows[(size_t) e].push_back({t, i});
+                ++total;
+            }
+        if (total == 0) return true;
+        const int Dm = g.dim, FF = g.ff;
+        const int B = std::max(1, std::min(kHelperRows, c.C));
+        std::vector<float> host_x((size_t) B * (size_t) Dm), host_y((size_t) B * (size_t) Dm);
+        std::vector<int> host_idx((size_t) kHelperRows), host_pos((size_t) nk), host_hbounds(2);
+        for (int i = 0; i < kHelperRows; ++i) host_idx[(size_t) i] = i;
+        HelperLayer& HL = hlp_layers[(size_t) li];
+        size_t done = 0;
+        for (int e = 0; e < l.n_exp; ++e) {
+            const auto& er = rows[(size_t) e];
+            if (er.empty()) continue;
+            const int s = (size_t) e < HL.slot_of_exp.size() ? HL.slot_of_exp[(size_t) e] : -1;
+            if (s < 0) {
+                cudaSetDevice(d.id);
+                err = "helper: prompt slot map inconsistent (layer " + std::to_string(li) + ", expert " + std::to_string(e) + ")";
+                return false;
+            }
+            for (size_t q0 = 0; q0 < er.size(); q0 += (size_t) B) {
+                const int nb = (int) std::min<size_t>((size_t) B, er.size() - q0);
+                cudaSetDevice(d.id);
+                for (int off = 0; off < nb; off += kWin * kPicks) {
+                    const int ns = std::min(kWin * kPicks, nb - off);
+                    Gather g{};
+                    for (int r = 0; r < ns; ++r)
+                        g.src[r] = er[(size_t) q0 + (size_t) off + (size_t) r].t;
+                    gather_rows(c.x, g, ns, Dm, c.hx + (size_t) off * (size_t) Dm, d.st);
+                }
+                if (cudaStreamSynchronize(d.st) != cudaSuccess) {
+                    cudaGetLastError();
+                    err = "helper: prompt activation gather failed";
+                    return false;
+                }
+                if (cudaMemcpy(host_x.data(), c.hx, (size_t) nb * (size_t) Dm * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+                    cudaGetLastError();
+                    err = "helper: prompt activation copy-out failed";
+                    return false;
+                }
+                if (cudaSetDevice(D.id) != cudaSuccess) {
+                    cudaGetLastError();
+                    D.dead = true;
+                    cudaSetDevice(d.id);
+                    err = "helper: prompt device select failed";
+                    return false;
+                }
+                host_hbounds[0] = 0;
+                host_hbounds[1] = nb;
+                bool ok = cudaMemcpy(D.hx, host_x.data(), (size_t) nb * (size_t) Dm * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+                          cudaMemcpy(D.hidx, host_idx.data(), (size_t) nb * sizeof(int), cudaMemcpyHostToDevice) == cudaSuccess &&
+                          cudaMemcpy(D.hbounds, host_hbounds.data(), 2 * sizeof(int), cudaMemcpyHostToDevice) == cudaSuccess;
+                if (ok) {
+                    x3::SetArgs sa;
+                    sa.wbase = HL.base_d + (size_t) s * HL.stride;
+                    sa.stride = HL.stride;
+                    sa.lay = l.lay;
+                    sa.n_exp = 1;
+                    sa.bounds = D.hbounds;
+                    sa.row0 = 0;
+                    sa.max_rows = nb;
+                    sa.n_embd = Dm;
+                    sa.n_ff = FF;
+                    sa.limit = g.lim;
+                    sa.x16 = nullptr;
+                    sa.skip_ge = 0;
+                    gg::set_gate_up(sa, D.hx, Dm, D.hidx, D.hh16, FF, D.st);
+                    gg::set_down(sa, D.hh16, FF, D.hy, Dm, D.st);
+                }
+                if (ok && (cudaStreamSynchronize(D.st) != cudaSuccess || cudaGetLastError() != cudaSuccess ||
+                           gg::launch_errors() != 0)) {
+                    cudaGetLastError();
+                    ok = false;
+                }
+                if (!ok) {
+                    D.dead = true;
+                    std::fprintf(stderr, "ds4: helper GPU %d failed in the prompt path; helper disabled\n", D.id);
+                    cudaSetDevice(d.id);
+                    err = "helper GPU " + std::to_string(D.id) + " prompt compute failed";
+                    return false;
+                }
+                if (cudaMemcpy(host_y.data(), D.hy, (size_t) nb * (size_t) Dm * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+                    cudaGetLastError();
+                    D.dead = true;
+                    cudaSetDevice(d.id);
+                    err = "helper: prompt result copy-out failed";
+                    return false;
+                }
+                cudaSetDevice(d.id);
+                if (cudaMemcpy(c.y, host_y.data(), (size_t) nb * (size_t) Dm * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+                    cudaGetLastError();
+                    err = "helper: prompt result copy-in failed";
+                    return false;
+                }
+                std::fill(host_pos.begin(), host_pos.end(), -1);
+                for (int r = 0; r < nb; ++r) {
+                    const HelperChunkRow& hr = er[(size_t) q0 + (size_t) r];
+                    host_pos[(size_t) hr.t * kPicks + hr.i] = r;
+                }
+                if (cudaMemcpy(c.hpos, host_pos.data(), (size_t) nk * sizeof(int), cudaMemcpyHostToDevice) != cudaSuccess) {
+                    cudaGetLastError();
+                    err = "helper: prompt combine map upload failed";
+                    return false;
+                }
+                moe_combine(c.acc, c.y, c.hpos, c.rw, T, l.k_exp, 0, nb, Dm, d.st);
+                if (cudaStreamSynchronize(d.st) != cudaSuccess) {
+                    cudaGetLastError();
+                    err = "helper: prompt combine failed";
+                    return false;
+                }
+                done += (size_t) nb;
+            }
+        }
+        st.helper_experts += (int64_t) done;
+        return true;
     }
 
     // the decode path's host side: each published routing in turn - its CPU lane experts (if any) into the answer's
@@ -12183,6 +12443,7 @@ struct Model::Impl {
                               cudaMemcpyDeviceToHost));
             }
         }
+        if (!helper_chunk_run(d, c, L0, mi, T, err)) return false;
         if (c.flow) {
             if (!flow_layer(d, c, L0, mi, wp.k, T, b, err)) return false;
             if (nm > 1) allreduce(c.acc, T * D, ab, mi, ++c.arb_seq, d.xcnt, s);
@@ -12208,9 +12469,16 @@ struct Model::Impl {
             const int half = (int) (S.kp % P);
             CK(cudaStreamWaitEvent(s, c.filled[half], 0));
             const int v0 = L0.pv_n + bt.j0;
-            if (!run_set(d, c, l, c.ring + (size_t) half * (c.ring_n / P) * c.ring_stride, v0, c.ring_stride, c.bounds,
-                         b.data(), v0, v0 + bt.n, T, err))
-                return false;
+            for (int k0 = 0; k0 < bt.n;) {
+                while (k0 < bt.n && helper_active(L0.il, L0.host_list[(size_t) (bt.j0 + k0)])) ++k0;
+                int k1 = k0;
+                while (k1 < bt.n && !helper_active(L0.il, L0.host_list[(size_t) (bt.j0 + k1)])) ++k1;
+                if (k1 > k0 &&
+                    !run_set(d, c, l, c.ring + (size_t) half * (c.ring_n / P) * c.ring_stride, v0, c.ring_stride, c.bounds,
+                             b.data(), v0 + k0, v0 + k1, T, err))
+                    return false;
+                k0 = k1;
+            }
             CK(cudaEventRecord(c.freed[half], s));
             ++S.kp;
             if (!copy_ahead(d, c, S, di, err)) return false;
